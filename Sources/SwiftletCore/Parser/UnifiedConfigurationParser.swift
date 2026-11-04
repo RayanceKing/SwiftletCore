@@ -48,6 +48,15 @@ public struct UnifiedConfigurationResult: Sendable, CustomStringConvertible {
     /// All parsed routing rules.
     public var rules: [RoutingRule] = []
 
+    /// Parsed proxy groups (for dynamic routing).
+    public var proxyGroups: [ParsedProxyGroup] = []
+
+    /// Static host‑name → IP address mappings (from `[Host]` block).
+    public var hosts: [String: String] = [:]
+
+    /// Dumb metadata dictionaries for L7 / cron script declarations.
+    public var scriptConfigs: [[String: String]] = []
+
     /// DNS server override (from `[General] dns-server`).
     public var dnsServers: [String] = []
 
@@ -61,12 +70,32 @@ public struct UnifiedConfigurationResult: Sendable, CustomStringConvertible {
     public var diagnostics: [String] = []
 
     public var description: String {
-        "nodes=\(nodes.count) rules=\(rules.count) bypass=\(bypassDomains.count) mitm=\(mitmHostnames.count)"
+        "nodes=\(nodes.count) rules=\(rules.count) groups=\(proxyGroups.count) hosts=\(hosts.count) scripts=\(scriptConfigs.count)"
     }
 
     /// Adds a diagnostic message.
     internal mutating func warn(_ message: String) {
         diagnostics.append("[Parser] \(message)")
+    }
+}
+
+/// Convenience typealias for the parsed configuration manifest.
+public typealias ParsedConfigurationManifest = UnifiedConfigurationResult
+
+// MARK: - Parsed Proxy Group
+
+/// An intermediate representation of a proxy group before it is
+/// materialised into a `ProxyGroup` actor.
+public struct ParsedProxyGroup: Sendable, CustomStringConvertible {
+    public let name: String
+    public let type: String          // "select" or "url-test"
+    public let options: [String]
+    public let url: String?
+    public let interval: TimeInterval
+    public let tolerance: Int
+
+    public var description: String {
+        "\(name)=\(type) → \(options.joined(separator: ","))"
     }
 }
 
@@ -133,6 +162,16 @@ public enum UnifiedConfigurationParser {
         return result
     }
 
+    // MARK: - Plugin Parser
+
+    /// Parses a Loon‑style plugin text payload as a mini‑config profile.
+    ///
+    /// Plugin text uses the same INI/CONF syntax as the main config,
+    /// supporting `[Script]`, `[MITM]`, `[Host]`, and other blocks.
+    public static func parsePlugin(_ rawText: String) -> UnifiedConfigurationResult {
+        parse(rawText)
+    }
+
     // MARK: - Block Dispatcher
 
     /// Routes a block's lines to the appropriate handler.
@@ -152,6 +191,10 @@ public enum UnifiedConfigurationParser {
             parseHostBlock(lines, into: &result)
         case "mitm":
             parseMitmBlock(lines, into: &result)
+        case "proxy group":
+            parseProxyGroupBlock(lines, into: &result)
+        case "script":
+            parseScriptBlock(lines, into: &result)
         default:
             // Unknown block — skip gracefully.
             result.warn("Skipping unknown block: [\(block)]")
@@ -228,6 +271,12 @@ public enum UnifiedConfigurationParser {
             return parseTrojanNode(parts: parts, into: &result)
         case "vless":
             return parseVLESSNode(parts: parts, into: &result)
+        case "hysteria2", "hy2":
+            return parseHysteria2Node(parts: parts, into: &result)
+        case "tuic":
+            return parseTUICNode(parts: parts, into: &result)
+        case "wireguard", "wg":
+            return parseWireGuardNode(parts: parts, into: &result)
         case "http", "https":
             return parseHTTPNode(parts: parts, into: &result)
         default:
@@ -517,6 +566,83 @@ public enum UnifiedConfigurationParser {
         )
     }
 
+    // MARK: - Hysteria 2 / TUIC / WireGuard Parsers
+
+    private static func parseHysteria2Node(
+        parts: [String],
+        into result: inout UnifiedConfigurationResult
+    ) -> ProxyNodeConfiguration? {
+        guard parts.count >= 3, let port = UInt16(parts[2]) else { return nil }
+        let values = namedValues(parts.dropFirst(3))
+        guard let password = values["password"], !password.isEmpty else {
+            result.warn("Hysteria2 node missing password")
+            return nil
+        }
+        return .hysteria2(
+            host: parts[1], port: port, password: password,
+            obfsOption: values["obfs"], obfsPassword: values["obfs-password"],
+            sni: values["sni"], insecure: boolValue(values["insecure"])
+        )
+    }
+
+    private static func parseTUICNode(
+        parts: [String],
+        into result: inout UnifiedConfigurationResult
+    ) -> ProxyNodeConfiguration? {
+        guard parts.count >= 3, let port = UInt16(parts[2]) else { return nil }
+        let values = namedValues(parts.dropFirst(3))
+        guard let uuid = values["uuid"], !uuid.isEmpty,
+              let password = values["password"], !password.isEmpty else {
+            result.warn("TUIC node requires uuid and password")
+            return nil
+        }
+        return .tuic(
+            host: parts[1], port: port, uuid: uuid, password: password,
+            congestionControl: values["congestion-control"] ?? "cubic",
+            sni: values["sni"], alpn: values["alpn"],
+            insecure: boolValue(values["insecure"])
+        )
+    }
+
+    private static func parseWireGuardNode(
+        parts: [String],
+        into result: inout UnifiedConfigurationResult
+    ) -> ProxyNodeConfiguration? {
+        let values = namedValues(parts.dropFirst())
+        guard let privateKey = values["private-key"], !privateKey.isEmpty,
+              let peerPublicKey = values["peer-public-key"], !peerPublicKey.isEmpty,
+              let endpoint = values["endpoint"], !endpoint.isEmpty else {
+            result.warn("WireGuard node requires endpoint, private-key, and peer-public-key")
+            return nil
+        }
+        let reservedBytes = values["reserved"]?.split(separator: ":").compactMap {
+            UInt8($0)
+        }
+        let addresses = values["addresses"]?.split(separator: "|").map(String.init)
+        return .wireguard(
+            privateKey: privateKey, peerPublicKey: peerPublicKey, endpoint: endpoint,
+            presharedKey: values["preshared-key"], reservedBytes: reservedBytes,
+            addresses: addresses, mtu: values["mtu"].flatMap(Int.init)
+        )
+    }
+
+    private static func namedValues<S: Sequence>(_ tokens: S) -> [String: String]
+    where S.Element == String {
+        Dictionary(uniqueKeysWithValues: tokens.compactMap { token in
+            let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else { return nil }
+            return (
+                String(pair[0]).trimmingCharacters(in: .whitespaces).lowercased(),
+                String(pair[1]).trimmingCharacters(in: .whitespaces)
+            )
+        })
+    }
+
+    private static func boolValue(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return ["true", "1", "yes"].contains(value.lowercased())
+    }
+
     // MARK: - HTTP Proxy Parser
 
     private static func parseHTTPNode(
@@ -611,15 +737,110 @@ public enum UnifiedConfigurationParser {
         _ lines: [String],
         into result: inout UnifiedConfigurationResult
     ) {
-        // Host mappings are informational; parse for future DNS override.
         for line in lines {
-            let parts = line.components(separatedBy: .whitespaces)
-                .filter { !$0.isEmpty }
-            if parts.count >= 2, let eq = line.firstIndex(of: "=") {
-                let host = line[..<eq].trimmingCharacters(in: .whitespaces)
-                let ip = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-                _ = (host, ip)  // Retained for future DNS override mapping.
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let host = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            let ip   = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            guard !host.isEmpty, !ip.isEmpty else { continue }
+            result.hosts[host] = ip
+        }
+    }
+
+    // MARK: - [Script] Block
+
+    /// Parses `[Script]` sections into dumb metadata dictionaries.
+    ///
+    /// Each line contains a script path and key=value attributes
+    /// (e.g. `type=cron, cronexpr="0 8 * * *"`).
+    private static func parseScriptBlock(
+        _ lines: [String],
+        into result: inout UnifiedConfigurationResult
+    ) {
+        for line in lines {
+            // Script lines: path, key=value, key=value, ...
+            // e.g.: "MyScript.js, type=cron, cronexpr=0 8 * * *"
+            let tokens = splitCommaSeparated(line)
+            guard let path = tokens.first, !path.isEmpty else { continue }
+
+            var entry: [String: String] = ["path": path]
+            for i in 1 ..< tokens.count {
+                let token = tokens[i]
+                if let eq = token.firstIndex(of: "=") {
+                    let k = String(token[..<eq]).trimmingCharacters(in: .whitespaces)
+                    let v = String(token[token.index(after: eq)...])
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                        .trimmingCharacters(in: .whitespaces)
+                    if !k.isEmpty { entry[k] = v }
+                }
             }
+            if entry.count > 1 { result.scriptConfigs.append(entry) }
+        }
+    }
+
+    // MARK: - [Proxy Group] Block
+
+    /// Parses `[Proxy Group]` sections for dynamic routing groups.
+    ///
+    /// Format:
+    /// ```
+    /// [Proxy Group]
+    /// AutoGroup = url-test, NodeA, NodeB, NodeC, url=http://cp.cloudflare.com/, interval=300, tolerance=50
+    /// ManualGroup = select, NodeA, NodeB
+    /// ```
+    private static func parseProxyGroupBlock(
+        _ lines: [String],
+        into result: inout UnifiedConfigurationResult
+    ) {
+        for line in lines {
+            guard let eq = line.firstIndex(of: "=") else { continue }
+
+            let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let valueStr = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            let parts = splitCommaSeparated(String(valueStr))
+
+            guard parts.count >= 2 else {
+                result.warn("Skipping malformed proxy group: \(name)")
+                continue
+            }
+
+            let type = parts[0].lowercased()
+
+            // Collect options (node/group names) and key=value params.
+            var options: [String] = []
+            var urlStr: String?
+            var interval: TimeInterval = 300
+            var tolerance = 100
+
+            for i in 1 ..< parts.count {
+                let token = parts[i].trimmingCharacters(in: .whitespaces)
+                if token.hasPrefix("url=") {
+                    urlStr = String(token.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                } else if token.hasPrefix("interval=") {
+                    interval = TimeInterval(
+                        String(token.dropFirst(9)).trimmingCharacters(in: .whitespaces)
+                    ) ?? 300
+                } else if token.hasPrefix("tolerance=") {
+                    tolerance = Int(
+                        String(token.dropFirst(10)).trimmingCharacters(in: .whitespaces)
+                    ) ?? 100
+                } else if !token.isEmpty {
+                    options.append(token)
+                }
+            }
+
+            guard !options.isEmpty else {
+                result.warn("Proxy group '\(name)' has no options")
+                continue
+            }
+
+            result.proxyGroups.append(ParsedProxyGroup(
+                name: String(name),
+                type: type,
+                options: options,
+                url: urlStr,
+                interval: interval,
+                tolerance: tolerance
+            ))
         }
     }
 
@@ -659,5 +880,29 @@ public enum UnifiedConfigurationParser {
         string.components(separatedBy: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }.filter { !$0.isEmpty }
+    }
+}
+
+// MARK: - Manifest Merging
+
+extension UnifiedConfigurationResult {
+
+    /// Merges another manifest into this one, aggregating all
+    /// collections without dropping any data.
+    ///
+    /// Rules, nodes, groups, hosts, scripts, DNS servers, bypass
+    /// domains, and MITM hostnames are all appended.
+    public func merging(_ other: UnifiedConfigurationResult) -> UnifiedConfigurationResult {
+        var merged = self
+        merged.nodes.append(contentsOf: other.nodes)
+        merged.rules.append(contentsOf: other.rules)
+        merged.proxyGroups.append(contentsOf: other.proxyGroups)
+        merged.hosts.merge(other.hosts) { _, new in new }
+        merged.scriptConfigs.append(contentsOf: other.scriptConfigs)
+        merged.dnsServers.append(contentsOf: other.dnsServers)
+        merged.bypassDomains.append(contentsOf: other.bypassDomains)
+        merged.mitmHostnames.append(contentsOf: other.mitmHostnames)
+        merged.diagnostics.append(contentsOf: other.diagnostics)
+        return merged
     }
 }

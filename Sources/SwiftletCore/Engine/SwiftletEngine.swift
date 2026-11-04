@@ -66,12 +66,15 @@ public enum SwiftletEngineError: Error, Sendable, CustomStringConvertible {
     case alreadyRunning
     case notRunning
     case shutdownTimeout
+    case bindFailed(port: UInt16, reason: String)
 
     public var description: String {
         switch self {
         case .alreadyRunning:   return "Engine is already running"
         case .notRunning:       return "Engine is not running"
         case .shutdownTimeout:  return "Graceful shutdown timed out"
+        case .bindFailed(let port, let reason):
+            return "Failed to bind local proxy listener on port \(port): \(reason)"
         }
     }
 }
@@ -194,28 +197,108 @@ public final class SwiftletEngine: @unchecked Sendable {
         }
 
         // ---- 6.  Bootstrap inbound servers ------------------------------
-        // SOCKS5 server.
-        let socksServer = Socks5Server(group: elg)
-        let socksChan = try await socksServer.start(
-            host: "127.0.0.1",
-            port: Int(localSocksPort)
-        )
-        self.socks5Channel = socksChan
-
-        // HTTP CONNECT server (inline bootstrap — HTTPInboundHandler is
-        // a ChannelInboundHandler that can be directly added to the pipeline).
-        let httpBootstrap = ServerBootstrap(group: elg)
-            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-            .childChannelInitializer { channel in
-                channel.pipeline.addHandler(HTTPInboundHandler())
+        do {
+            // SOCKS5 server.
+            let node = nodes.first
+            let routing = re
+            let connector: @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel> = {
+                eventLoop, target in
+                let promise = eventLoop.makePromise(of: Channel.self)
+                Task {
+                    let ip = try? CIDRParser.parseIPv4Address(target.host)
+                    let decision = await routing.route(
+                        domain: ip == nil ? target.host : nil,
+                        ip: ip
+                    )
+                    switch decision {
+                    case .block:
+                        promise.fail(ProxyConnectionError.blocked(target.host))
+                    case .direct:
+                        ProxyConnectionFactory().connect(
+                            on: eventLoop,
+                            target: target
+                        ).cascade(to: promise)
+                    case .proxy:
+                        guard let node else {
+                            promise.fail(
+                                ProxyConnectionError.unsupportedNode("no configured node")
+                            )
+                            return
+                        }
+                        ProxyConnectionFactory(node: node).connect(
+                            on: eventLoop,
+                            target: target
+                        ).cascade(to: promise)
+                    }
+                }
+                return promise.futureResult
             }
-        let httpChan = try await httpBootstrap.bind(
-            host: "127.0.0.1",
-            port: Int(localHttpPort)
-        ).get()
-        self.httpChannel = httpChan
+            let socksServer = Socks5Server(
+                group: elg,
+                upstreamConnector: connector
+            )
+            do {
+                self.socks5Channel = try await socksServer.start(
+                    host: "127.0.0.1",
+                    port: Int(localSocksPort)
+                )
+            } catch {
+                throw SwiftletEngineError.bindFailed(
+                    port: localSocksPort,
+                    reason: String(describing: error)
+                )
+            }
 
-        state = .running
+            // HTTP CONNECT server (inline bootstrap — HTTPInboundHandler is
+            // a ChannelInboundHandler that can be directly added to the pipeline).
+            let httpBootstrap = ServerBootstrap(group: elg)
+                .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+                .childChannelInitializer { channel in
+                    channel.pipeline.addHandler(
+                        HTTPInboundHandler(upstreamConnector: connector)
+                    )
+                }
+            do {
+                self.httpChannel = try await httpBootstrap.bind(
+                    host: "127.0.0.1",
+                    port: Int(localHttpPort)
+                ).get()
+            } catch {
+                throw SwiftletEngineError.bindFailed(
+                    port: localHttpPort,
+                    reason: String(describing: error)
+                )
+            }
+
+            state = .running
+        } catch {
+            // A failed bind (typically NIOCore.IOError — address already in
+            // use / permission denied) must not leave the engine wedged in
+            // `.starting` with a leaked event‑loop group.  Otherwise every
+            // subsequent boot throws `alreadyRunning` and the tunnel can
+            // never recover.  Tear everything down and reset state first.
+            await self.teardownOnFailure()
+            state = .stopped
+            throw error
+        }
+    }
+
+    // MARK: - Failure Teardown
+
+    /// Releases any partially‑initialised resources after a failed
+    /// `start()` so the engine can be re‑started cleanly.
+    private func teardownOnFailure() async {
+        if let ch = socks5Channel { try? await ch.close(mode: .all); socks5Channel = nil }
+        if let ch = httpChannel { try? await ch.close(mode: .all); httpChannel = nil }
+        if let elg = eventLoopGroup {
+            try? await elg.shutdownGracefully()
+            eventLoopGroup = nil
+        }
+        routingEngine = nil
+        dnsRacingClient = nil
+        connectionPool = nil
+        localSocksPort = 0
+        localHttpPort = 0
     }
 
     // MARK: - Start (Subscription URIs)

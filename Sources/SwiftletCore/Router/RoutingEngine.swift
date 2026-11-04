@@ -30,6 +30,22 @@
 
 import Foundation
 
+// MARK: - Routing Engine Errors
+
+public enum RoutingEngineError: Error, Sendable, CustomStringConvertible {
+    case groupNotFound(String)
+    case optionNotFound(String, in: String)
+
+    public var description: String {
+        switch self {
+        case .groupNotFound(let name):
+            return "Proxy group '\(name)' not found"
+        case .optionNotFound(let option, let group):
+            return "Option '\(option)' not found in group '\(group)'"
+        }
+    }
+}
+
 // MARK: - Routing Engine
 
 /// The central routing engine that evaluates targets and returns decisions.
@@ -59,6 +75,11 @@ public actor RoutingEngine {
     /// The default decision when no rule matches.
     public var defaultDecision: RoutingDecision = .proxy
 
+    /// Sets the default decision applied when no rule matches.
+    public func setDefaultDecision(_ decision: RoutingDecision) {
+        self.defaultDecision = decision
+    }
+
     // MARK: - Fake IP (optional)
 
     /// An optional Fake IP pool manager.  When set, IP targets that fall
@@ -79,6 +100,63 @@ public actor RoutingEngine {
     /// rules (anti‑DNS‑leak).
     public var dnsResolver: AsyncDNSResolver?
 
+    // MARK: - Proxy Groups
+
+    /// The global registry of dynamic proxy groups, keyed by name.
+    public var proxyGroups: [String: ProxyGroup] = [:]
+
+    /// Registers a proxy group into the engine.
+    public func registerGroup(_ group: ProxyGroup) {
+        proxyGroups[group.name] = group
+    }
+
+    /// Resolves a group name through any nesting to a leaf node name.
+    /// Returns the input unchanged if it is not a registered group name.
+    public func resolveGroup(_ groupOrNodeName: String) async -> String {
+        await resolveGroupOption(groupOrNodeName, in: proxyGroups) ?? groupOrNodeName
+    }
+
+    // MARK: - Group Mutation Primitives
+
+    /// Atomically selects a new active option within a proxy group,
+    /// flushing stale routing caches so subsequent connections route
+    /// through the freshly assigned node immediately.
+    ///
+    /// - Parameters:
+    ///   - groupName: The registered proxy group name.
+    ///   - optionName: The candidate node/group name to activate.
+    /// - Throws: `RoutingEngineError.groupNotFound` if the group is
+    ///   not registered, or `RoutingEngineError.optionNotFound` if
+    ///   the option does not exist within the group.
+    public func selectOption(
+        inGroup groupName: String,
+        optionName: String
+    ) async throws {
+        guard let group = proxyGroups[groupName] else {
+            throw RoutingEngineError.groupNotFound(groupName)
+        }
+
+        let success = await group.select(option: optionName)
+        guard success else {
+            throw RoutingEngineError.optionNotFound(optionName, in: groupName)
+        }
+
+        // Diagnostic hook: script‑driven route mutation.
+        Task {
+            await SessionDiagnosticsTracker.shared.trackNewSession(
+                inbound: .custom("group-mutation"),
+                client: "System",
+                target: "group:\(groupName) → \(optionName)"
+            )
+        }
+    }
+
+    /// Returns the currently selected option for a registered group.
+    public func currentOption(forGroup groupName: String) async -> String? {
+        proxyGroups[groupName].map { _ in }  // ensure group exists
+        return await proxyGroups[groupName]?.selectedOption
+    }
+
     // MARK: - General‑Purpose Rule Store
 
     /// Rules that require context beyond domain/IP (userAgent, ASN,
@@ -86,6 +164,10 @@ public actor RoutingEngine {
     private var generalRules: [RoutingRule] = []
 
     // MARK: - Initialisation
+
+    /// The global singleton routing engine, shared across the tunnel
+    /// provider and the expand engine for consistent rule evaluation.
+    public static let shared = RoutingEngine()
 
     public init() {
         self.domainTrie     = DomainTrie()
@@ -146,13 +228,14 @@ public actor RoutingEngine {
         }
     }
 
-    /// Removes all rules.
+    /// Removes all rules and groups.
     public func reset() {
         domainTrie.removeAll()
         ipv4RadixTree.removeAll()
         ipv6RadixTree.removeAll()
         keywordMatcher.removeAll()
         generalRules.removeAll()
+        proxyGroups.removeAll()
     }
 
     // MARK: - Contextual Routing (primary entry point)

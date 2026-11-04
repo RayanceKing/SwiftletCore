@@ -67,6 +67,18 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
 
     /// Current position in the SOCKS5 connection lifecycle.
     private var state: State = .awaitingGreeting
+    private var pendingInbound = [ByteBuffer]()
+
+    private let upstreamConnector: @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
+
+    public init(
+        upstreamConnector: @escaping @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
+            = { eventLoop, target in
+                ProxyConnectionFactory().connect(on: eventLoop, target: target)
+            }
+    ) {
+        self.upstreamConnector = upstreamConnector
+    }
 
     // MARK: - ChannelInboundHandler
 
@@ -81,6 +93,9 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
 
         case (.awaitingRequest, .request(let request)):
             handleRequest(context: context, request: request)
+
+        case (.connecting, .raw(let buffer)):
+            pendingInbound.append(buffer)
 
         case (.connecting, _):
             // The client sent data before we finished connecting — this is a
@@ -150,19 +165,14 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
         // --- Command validation ------------------------------------------
         guard request.command == .connect else {
             // BIND and UDP ASSOCIATE are not yet implemented.
-            // Write the error reply directly as raw bytes and close.
-            var errorReply = context.channel.allocator.buffer(capacity: 10)
-            errorReply.writeInteger(UInt8(0x05), as: UInt8.self)       // VER
-            errorReply.writeInteger(
-                Socks5Reply.commandNotSupported.rawValue,
-                as: UInt8.self
-            )                                                            // REP
-            errorReply.writeInteger(UInt8(0x00), as: UInt8.self)       // RSV
-            errorReply.writeInteger(UInt8(0x01), as: UInt8.self)       // ATYP = IPv4
-            errorReply.writeBytes([0x00, 0x00, 0x00, 0x00])             // 0.0.0.0
-            errorReply.writeInteger(UInt16(0), as: UInt16.self)         // port 0
             let channel = context.channel
-            channel.writeAndFlush(errorReply).whenComplete { _ in
+            context.writeAndFlush(
+                wrapOutboundOut(
+                    .response(
+                        Socks5Response(reply: .commandNotSupported)
+                    )
+                )
+            ).whenComplete { _ in
                 channel.close(mode: .all, promise: nil)
             }
             return
@@ -181,24 +191,16 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
         context: ChannelHandlerContext,
         target: Socks5Target
     ) {
-        let bootstrap = ClientBootstrap(group: context.eventLoop)
-            .connectTimeout(.seconds(10))
-            .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-            .channelInitializer { channel in
-                // The remote channel starts with an empty pipeline — raw TCP.
-                channel.eventLoop.makeSucceededVoidFuture()
-            }
-
-        let future: EventLoopFuture<Channel>
-
+        let proxyTarget: ProxyTarget
         switch target {
         case .ipv4(let address, let port):
-            future = bootstrap.connect(host: address, port: port)
+            proxyTarget = ProxyTarget(host: address, port: UInt16(port))
         case .domain(let name, let port):
-            future = bootstrap.connect(host: name, port: port)
+            proxyTarget = ProxyTarget(host: name, port: UInt16(port))
         case .ipv6(let address, let port):
-            future = bootstrap.connect(host: address, port: port)
+            proxyTarget = ProxyTarget(host: address, port: UInt16(port))
         }
+        let future = upstreamConnector(context.eventLoop, proxyTarget)
 
         // Capture the client Channel for lifetime checks inside the
         // @Sendable closure without capturing the non-Sendable context.
@@ -245,20 +247,14 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
         clientChannel: Channel,
         remoteChannel: Channel
     ) {
-        // Encode a SUCCEEDED reply as raw bytes (10 bytes total).
-        // Format: VER(0x05) | REP(0x00) | RSV(0x00) | ATYP(0x01) |
-        //         BND.ADDR(0.0.0.0) | BND.PORT(0)
-        var reply = clientChannel.allocator.buffer(capacity: 10)
-        reply.writeInteger(UInt8(0x05), as: UInt8.self)      // VER
-        reply.writeInteger(UInt8(0x00), as: UInt8.self)      // REP = succeeded
-        reply.writeInteger(UInt8(0x00), as: UInt8.self)      // RSV
-        reply.writeInteger(UInt8(0x01), as: UInt8.self)      // ATYP = IPv4
-        reply.writeBytes([0x00, 0x00, 0x00, 0x00])            // 0.0.0.0
-        reply.writeInteger(UInt16(0), as: UInt16.self)        // port 0
-
-        clientChannel.writeAndFlush(reply, promise: nil)
-        state = .done
-        setupRelay(clientChannel: clientChannel, remoteChannel: remoteChannel)
+        let writePromise = clientChannel.eventLoop.makePromise(of: Void.self)
+        setupRelay(
+            clientChannel: clientChannel,
+            remoteChannel: remoteChannel,
+            responsePromise: writePromise,
+            pendingInbound: pendingInbound
+        )
+        pendingInbound.removeAll(keepingCapacity: false)
     }
 
     // MARK: - Outbound Failure
@@ -271,16 +267,11 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
     ) {
         let replyCode = mapToReply(error)
 
-        // Encode the error reply as raw bytes (10 bytes total).
-        var reply = clientChannel.allocator.buffer(capacity: 10)
-        reply.writeInteger(UInt8(0x05), as: UInt8.self)       // VER
-        reply.writeInteger(replyCode.rawValue, as: UInt8.self) // REP
-        reply.writeInteger(UInt8(0x00), as: UInt8.self)       // RSV
-        reply.writeInteger(UInt8(0x01), as: UInt8.self)       // ATYP = IPv4
-        reply.writeBytes([0x00, 0x00, 0x00, 0x00])             // 0.0.0.0
-        reply.writeInteger(UInt16(0), as: UInt16.self)         // port 0
-
-        clientChannel.writeAndFlush(reply).whenComplete { _ in
+        clientChannel.writeAndFlush(
+            Socks5OutboundMessage.response(
+                Socks5Response(reply: replyCode)
+            )
+        ).whenComplete { _ in
             clientChannel.close(mode: .all, promise: nil)
         }
     }
@@ -319,7 +310,9 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
     /// all captured state lives in the flat‑map chain, not in `self`.
     private func setupRelay(
         clientChannel: Channel,
-        remoteChannel: Channel
+        remoteChannel: Channel,
+        responsePromise: EventLoopPromise<Void>,
+        pendingInbound: [ByteBuffer]
     ) {
 
         let clientRelay = Socks5RelayHandler(peerChannel: remoteChannel)
@@ -353,12 +346,27 @@ public final class Socks5InboundHandler: ChannelInboundHandler, RemovableChannel
         }.whenComplete { result in
             switch result {
             case .success:
-                // Kick off reads on both channels — everything is wired up.
-                clientChannel.read()
-                remoteChannel.read()
+                var response = clientChannel.allocator.buffer(capacity: 10)
+                response.writeBytes([
+                    0x05, 0x00, 0x00, 0x01,
+                    0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00
+                ])
+                clientChannel.writeAndFlush(
+                    response,
+                    promise: responsePromise
+                )
+                responsePromise.futureResult.whenComplete { _ in
+                    for buffer in pendingInbound {
+                        remoteChannel.writeAndFlush(buffer, promise: nil)
+                    }
+                    clientChannel.read()
+                    remoteChannel.read()
+                }
 
-            case .failure:
+            case .failure(let error):
                 // Pipeline reconfiguration failed — tear both sides down.
+                responsePromise.fail(error)
                 clientChannel.close(mode: .all, promise: nil)
                 remoteChannel.close(mode: .all, promise: nil)
             }

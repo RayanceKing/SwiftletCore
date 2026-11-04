@@ -61,6 +61,9 @@ public enum OutboundProtocol: Sendable, Equatable {
         alterId: Int = 0
     )
 
+    /// Snell v4 (PSK + HKDF‑SHA256 + AES‑128‑GCM, no TLS).
+    case snell(psk: String)
+
     /// WireGuard (Noise_IKpsk2 + Transport Data).
     case wireGuard(
         privateKey: String,
@@ -171,6 +174,7 @@ public enum OutboundProtocol: Sendable, Equatable {
         case .trojan:                   return "Trojan"
         case .vless:                    return "VLESS-REALITY"
         case .vmess:                    return "VMess"
+        case .snell:                    return "Snell v4"
         case .wireGuard:               return "WireGuard"
         case .vmessHttp:               return "VMess+HTTP"
         case .vlessHttp:               return "VLESS+HTTP"
@@ -219,7 +223,7 @@ public enum OutboundProtocol: Sendable, Equatable {
     public var isTLS: Bool {
         switch self {
         case .shadowsocks, .shadowsocksHttp,
-             .shadowsocksSimpleTLSObfs, .wireGuard:
+             .shadowsocksSimpleTLSObfs, .snell, .wireGuard:
             return false
         case .trojan, .vless, .vmess,
              .vmessHttp, .vlessHttp, .trojanHttp,

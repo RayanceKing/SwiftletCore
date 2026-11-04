@@ -40,6 +40,7 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
     private enum Phase {
         case greeting
         case request
+        case raw
     }
 
     private var phase: Phase = .greeting
@@ -55,6 +56,13 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
             return try decodeGreeting(context: context, buffer: &buffer)
         case .request:
             return try decodeRequest(context: context, buffer: &buffer)
+        case .raw:
+            guard buffer.readableBytes > 0 else {
+                return .needMoreData
+            }
+            let data = buffer.readSlice(length: buffer.readableBytes)!
+            context.fireChannelRead(wrapInboundOut(.raw(data)))
+            return .continue
         }
     }
 
@@ -247,6 +255,7 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
         // Deliver the parsed request downstream.
         let request = Socks5Request(command: command, target: target)
         context.fireChannelRead(wrapInboundOut(.request(request)))
+        phase = .raw
         return .continue
     }
 

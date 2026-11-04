@@ -17,7 +17,8 @@
 //  Encrypted chunks arriving from the remote peer are reassembled,
 //  decrypted, and the resulting plaintext is fired into the pipeline.
 //  Partial reads are handled transparently via an internal accumulation
-//  buffer and a state machine (`waitingForSalt` → `waitingForChunk`).
+// buffer and a state machine (`waitingForSalt` → `waitingForLength` →
+// `waitingForPayload`).
 //
 //===----------------------------------------------------------------------===//
 
@@ -55,7 +56,8 @@ public final class ShadowsocksOutboundHandler: ChannelDuplexHandler,
 
     private enum InboundState {
         case waitingForSalt
-        case waitingForChunk
+        case waitingForLength
+        case waitingForPayload(Int)
     }
 
     private var inboundState: InboundState = .waitingForSalt
@@ -86,6 +88,11 @@ public final class ShadowsocksOutboundHandler: ChannelDuplexHandler,
         data: NIOAny,
         promise: EventLoopPromise<Void>?
     ) {
+        if session == nil {
+            let (salt, newSession) = cipher.newSession()
+            session = newSession
+            pendingSalt = salt
+        }
         guard let session = session else {
             promise?.fail(CipherError.invalidSalt(0))
             return
@@ -112,7 +119,7 @@ public final class ShadowsocksOutboundHandler: ChannelDuplexHandler,
             offset += chunkSize
 
             do {
-                let encrypted = try session.encryptChunk(plaintext: chunk)
+                let encrypted = try session.encryptStreamChunk(plaintext: chunk)
                 allCiphertext.append(encrypted)
             } catch {
                 promise?.fail(error)
@@ -144,8 +151,9 @@ public final class ShadowsocksOutboundHandler: ChannelDuplexHandler,
         }
         inboundBuffer.append(contentsOf: bytes)
 
-        // Process all complete chunks in the buffer.
+        // Process all complete stream frames in the buffer.
         processInboundBuffer(context: context)
+        context.read()
     }
 
     /// Drains the internal `inboundBuffer`, parsing salt and decrypting
@@ -163,48 +171,43 @@ public final class ShadowsocksOutboundHandler: ChannelDuplexHandler,
                 let salt = Data(inboundBuffer.prefix(saltLen))
                 inboundBuffer.removeFirst(saltLen)
                 self.session = cipher.session(from: salt)
-                inboundState = .waitingForChunk
-                // Fall through to process the first chunk.
+                inboundState = .waitingForLength
 
-            case .waitingForChunk:
+            case .waitingForLength:
                 guard let session = session else { return }
-
-                // Each chunk: [encrypted data] + [tag]
-                // We need at least tagLen bytes to attempt decryption, but
-                // we cannot know the chunk size without decrypting the first
-                // 2 + tagLen bytes (length prefix).
-                //
-                // Strategy: try to decrypt the chunk. If it fails due to
-                // insufficient data, wait for more bytes.
-
-                // Minimum bytes for a valid chunk: 2 (length) + tagLen
-                let minChunkSize = 2 + tagLen
-                guard inboundBuffer.count >= minChunkSize else { return }
-
-                // Copy the buffer for decryption attempt.
-                let available = Data(inboundBuffer)
-
+                let frameLength = 2 + tagLen
+                guard inboundBuffer.count >= frameLength else { return }
+                let frame = Data(inboundBuffer.prefix(frameLength))
                 do {
-                    let plaintext = try session.decryptChunk(ciphertext: available)
+                    let length = try session.decryptStreamLength(ciphertext: frame)
+                    guard length <= cipher.cipherType.maxChunkSize else {
+                        throw CipherError.invalidPlaintextLength(length)
+                    }
+                    inboundBuffer.removeFirst(frameLength)
+                    inboundState = .waitingForPayload(length)
+                } catch {
+                    context.fireErrorCaught(error)
+                    return
+                }
 
-                    // Success — remove consumed bytes from buffer.
-                    // We don't know exactly how many bytes were consumed;
-                    // the ciphertext length is: 2 + plaintext.count + tagLen
-                    let consumed = 2 + plaintext.count + tagLen
-                    inboundBuffer.removeFirst(min(consumed, inboundBuffer.count))
-
-                    // Emit the plaintext.
+            case .waitingForPayload(let length):
+                guard let session = session else { return }
+                let frameLength = length + tagLen
+                guard inboundBuffer.count >= frameLength else { return }
+                let frame = Data(inboundBuffer.prefix(frameLength))
+                do {
+                    let plaintext = try session.decryptStreamPayload(
+                        ciphertext: frame,
+                        length: length
+                    )
+                    inboundBuffer.removeFirst(frameLength)
+                    inboundState = .waitingForLength
                     var outBuffer = context.channel.allocator.buffer(
                         capacity: plaintext.count
                     )
                     outBuffer.writeBytes(plaintext)
                     context.fireChannelRead(wrapInboundOut(outBuffer))
-
-                } catch CipherError.invalidChunkLength {
-                    // Not enough data yet — wait for more.
-                    return
                 } catch {
-                    // Irrecoverable error — tear down the connection.
                     context.fireErrorCaught(error)
                     return
                 }

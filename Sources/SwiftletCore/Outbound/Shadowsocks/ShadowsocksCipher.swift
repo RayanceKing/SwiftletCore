@@ -225,6 +225,24 @@ public final class ShadowsocksSession: @unchecked Sendable {
         }
     }
 
+    /// Encrypts one standard Shadowsocks stream chunk.
+    ///
+    /// Standard AEAD stream mode encrypts the two-byte payload length and the
+    /// payload as separate frames, each consuming one nonce counter.
+    public func encryptStreamChunk(plaintext: Data) throws -> Data {
+        guard plaintext.count <= 0x3FFF else {
+            throw CipherError.invalidPlaintextLength(plaintext.count)
+        }
+        var length = Data([
+            UInt8(plaintext.count >> 8),
+            UInt8(plaintext.count & 0xFF)
+        ])
+        let encryptedLength = try sealStreamFrame(&length)
+        var payload = plaintext
+        let encryptedPayload = try sealStreamFrame(&payload)
+        return encryptedLength + encryptedPayload
+    }
+
     // MARK: Decryption
 
     /// Decrypts an AEAD ciphertext (ciphertext + tag) back into plaintext.
@@ -274,6 +292,85 @@ public final class ShadowsocksSession: @unchecked Sendable {
             throw CipherError.lengthMismatch(declared: Int(payloadLength), actual: payload.count)
         }
         return payload
+    }
+
+    /// Decrypts a standard stream length frame.
+    public func decryptStreamLength(ciphertext: Data) throws -> Int {
+        guard ciphertext.count == cipherType.tagLength + 2 else {
+            throw CipherError.invalidChunkLength(ciphertext.count)
+        }
+        let plaintext = try openStreamFrame(ciphertext)
+        guard plaintext.count == 2 else {
+            throw CipherError.invalidPlaintextLength(plaintext.count)
+        }
+        return (Int(plaintext[0]) << 8) | Int(plaintext[1])
+    }
+
+    /// Decrypts a standard stream payload frame.
+    public func decryptStreamPayload(ciphertext: Data, length: Int) throws -> Data {
+        guard ciphertext.count == length + cipherType.tagLength else {
+            throw CipherError.invalidChunkLength(ciphertext.count)
+        }
+        let plaintext = try openStreamFrame(ciphertext)
+        guard plaintext.count == length else {
+            throw CipherError.lengthMismatch(
+                declared: length,
+                actual: plaintext.count
+            )
+        }
+        return plaintext
+    }
+
+    private func sealStreamFrame(_ plaintext: inout Data) throws -> Data {
+        let nonce = makeNonce(counter: encryptCounter)
+        encryptCounter &+= 1
+        switch cipherType {
+        case .aes128GCM, .aes256GCM:
+            let sealed = try AES.GCM.seal(
+                plaintext,
+                using: material.key,
+                nonce: try AES.GCM.Nonce(data: nonce)
+            )
+            return sealed.ciphertext + sealed.tag
+        case .chacha20Poly1305:
+            let sealed = try ChaChaPoly.seal(
+                plaintext,
+                using: material.key,
+                nonce: try ChaChaPoly.Nonce(data: nonce)
+            )
+            return sealed.ciphertext + sealed.tag
+        }
+    }
+
+    private func openStreamFrame(_ ciphertext: Data) throws -> Data {
+        let nonce = makeNonce(counter: decryptCounter)
+        decryptCounter &+= 1
+        let tagLength = cipherType.tagLength
+        guard ciphertext.count >= tagLength else {
+            throw CipherError.invalidChunkLength(ciphertext.count)
+        }
+        let rawCiphertext = ciphertext.prefix(ciphertext.count - tagLength)
+        let tag = ciphertext.suffix(tagLength)
+        switch cipherType {
+        case .aes128GCM, .aes256GCM:
+            return try AES.GCM.open(
+                try AES.GCM.SealedBox(
+                    nonce: try AES.GCM.Nonce(data: nonce),
+                    ciphertext: rawCiphertext,
+                    tag: tag
+                ),
+                using: material.key
+            )
+        case .chacha20Poly1305:
+            return try ChaChaPoly.open(
+                try ChaChaPoly.SealedBox(
+                    nonce: try ChaChaPoly.Nonce(data: nonce),
+                    ciphertext: rawCiphertext,
+                    tag: tag
+                ),
+                using: material.key
+            )
+        }
     }
 
     /// Skips the initial salt bytes from a peer's first message and

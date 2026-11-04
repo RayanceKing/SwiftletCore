@@ -46,6 +46,16 @@ struct HTTPInboundHandlerTests {
         #expect(handler.connectTarget?.port == 8080)
     }
 
+    @Test func parsesBracketedIPv6ConnectTarget() {
+        let handler = HTTPInboundHandler()
+        let request = "CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n"
+
+        try! simulateParse(handler: handler, request: request)
+
+        #expect(handler.connectTarget?.host == "::1")
+        #expect(handler.connectTarget?.port == 8443)
+    }
+
     @Test func parsesConnectTargetWithNonStandardPort() {
         let handler = HTTPInboundHandler()
         let request = "CONNECT proxy.example.com:3128 HTTP/1.1\r\nHost: proxy.example.com:3128\r\n\r\n"

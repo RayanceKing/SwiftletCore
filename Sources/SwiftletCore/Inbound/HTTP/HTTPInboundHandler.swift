@@ -51,6 +51,17 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
     public typealias InboundIn  = ByteBuffer
     public typealias InboundOut = ByteBuffer
 
+    private let upstreamConnector: @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
+
+    public init(
+        upstreamConnector: @escaping @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
+            = { eventLoop, target in
+                ProxyConnectionFactory().connect(on: eventLoop, target: target)
+            }
+    ) {
+        self.upstreamConnector = upstreamConnector
+    }
+
     // MARK: - State
 
     public enum State: Sendable, CustomStringConvertible {
@@ -153,18 +164,12 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
         }
 
         let target = parts[1]
-        let hostPort = target.components(separatedBy: ":")
-        guard hostPort.count == 2,
-              let port = UInt16(hostPort[1]) else {
+        guard let connectTarget = Self.parseTarget(target) else {
             fail(context: context,
                  error: HTTPInboundError.invalidTarget(target))
             return
         }
 
-        let connectTarget = HTTPConnectTarget(
-            host: hostPort[0],
-            port: port
-        )
         self.connectTarget = connectTarget
 
         // ---- Slice residue bytes (payload after \r\n\r\n) ---------------
@@ -178,28 +183,59 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
             residue = Data()
         }
 
-        // Discard the parse buffer.
         parseBuffer = Data()
+        let clientChannel = context.channel
+        let clientPipeline = context.pipeline
+        upstreamConnector(
+            context.eventLoop,
+            ProxyTarget(host: connectTarget.host, port: connectTarget.port)
+        ).whenComplete { [weak self] result in
+            guard let self, clientChannel.isActive else {
+                if case .success(let channel) = result {
+                    channel.close(mode: .all, promise: nil)
+                }
+                return
+            }
 
-        // ---- Send 200 response ------------------------------------------
-        let response = "HTTP/1.1 200 Connection Established\r\n\r\n"
-        var out = context.channel.allocator.buffer(
-            capacity: response.utf8.count
-        )
-        out.writeString(response)
-        context.writeAndFlush(wrapInboundOut(out), promise: nil)
+            switch result {
+            case .success(let remoteChannel):
+                let relay = Socks5RelayHandler(peerChannel: remoteChannel)
+                let remoteRelay = Socks5RelayHandler(peerChannel: clientChannel)
+                remoteChannel.pipeline.addHandler(remoteRelay).whenComplete { pipelineResult in
+                    guard case .success = pipelineResult else {
+                        remoteChannel.close(mode: .all, promise: nil)
+                        clientChannel.close(mode: .all, promise: nil)
+                        return
+                    }
 
-        // ---- Transition to raw streaming --------------------------------
-        state = .rawStreaming
+                    clientPipeline.addHandler(relay).whenComplete { addResult in
+                        guard case .success = addResult else {
+                            remoteChannel.close(mode: .all, promise: nil)
+                            clientChannel.close(mode: .all, promise: nil)
+                            return
+                        }
 
-        // If the client sent payload bytes immediately after the CONNECT
-        // header (pipelining), emit them now.
-        if !residue.isEmpty {
-            var residueBuf = context.channel.allocator.buffer(
-                capacity: residue.count
-            )
-            residueBuf.writeBytes(residue)
-            context.fireChannelRead(wrapInboundOut(residueBuf))
+                        let response = "HTTP/1.1 200 Connection Established\r\n\r\n"
+                        var out = clientChannel.allocator.buffer(
+                            capacity: response.utf8.count
+                        )
+                        out.writeString(response)
+                        clientChannel.writeAndFlush(out, promise: nil)
+                        self.state = .rawStreaming
+
+                        if !residue.isEmpty {
+                            var residueBuf = clientChannel.allocator.buffer(
+                                capacity: residue.count
+                            )
+                            residueBuf.writeBytes(residue)
+                            clientPipeline.fireChannelRead(residueBuf)
+                        }
+                    }
+                }
+
+            case .failure(let error):
+                self.fail(channel: clientChannel, error: error)
+            }
         }
     }
 
@@ -261,13 +297,11 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
         }
 
         let target = parts[1]
-        let hostPort = target.components(separatedBy: ":")
-        guard hostPort.count == 2, let port = UInt16(hostPort[1]) else {
+        guard let connectTarget = Self.parseTarget(target) else {
             state = .failed(HTTPInboundError.invalidTarget(target))
             return
         }
 
-        let connectTarget = HTTPConnectTarget(host: hostPort[0], port: port)
         self.connectTarget = connectTarget
 
         // Discard parse buffer and transition.
@@ -278,6 +312,38 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
     private func fail(context: ChannelHandlerContext, error: Error) {
         state = .failed(error)
         context.close(mode: .all, promise: nil)
+    }
+
+    private func fail(channel: Channel, error: Error) {
+        state = .failed(error)
+        parseBuffer = Data()
+        channel.close(mode: .all, promise: nil)
+    }
+
+    private static func parseTarget(_ target: String) -> HTTPConnectTarget? {
+        if target.first == "[" {
+            guard let closingBracket = target.firstIndex(of: "]"),
+                  target.index(after: closingBracket) < target.endIndex,
+                  target[target.index(after: closingBracket)] == ":"
+            else {
+                return nil
+            }
+            let host = String(target[target.index(after: target.startIndex) ..< closingBracket])
+            let portStart = target.index(after: closingBracket)
+            let port = String(target[target.index(after: portStart)...])
+            guard !host.isEmpty, let value = UInt16(port) else { return nil }
+            return HTTPConnectTarget(host: host, port: value)
+        }
+
+        guard let separator = target.lastIndex(of: ":"),
+              target[..<separator].first != "[",
+              !target[..<separator].contains(":"),
+              let port = UInt16(target[target.index(after: separator)...])
+        else {
+            return nil
+        }
+        let host = String(target[..<separator])
+        return host.isEmpty ? nil : HTTPConnectTarget(host: host, port: port)
     }
 }
 

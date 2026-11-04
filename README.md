@@ -127,7 +127,24 @@ swift build
 
 # 运行全部测试
 swift test
+
+# 建议的回归顺序
+swift test --filter HTTPInboundHandler
+swift test --filter SwiftletEngineLifecycleTests
+swift test --parallel
 ```
+
+### 本地代理链路
+
+`Socks5Server` 和 HTTP CONNECT 入站现在都通过统一的 `ProxyConnectionFactory`
+建立上游连接，并在握手完成后切换为双向原始字节 relay。未配置节点时使用
+直连；配置基础 Shadowsocks 节点（无 obfs）时会建立加密 TCP 出站并发送目标
+地址。其他节点协议仍由各自的协议 handler 实现，但尚未全部接入统一的 live
+TCP connector，不能仅凭协议单元测试宣称已完成外部互通。
+
+完整验证应使用本地 origin server 和一个实际的 Shadowsocks 服务端，分别从
+SOCKS5 与 HTTP CONNECT 客户端发送 payload，检查 origin 收发字节以及连接关闭
+传播。不要把只验证编解码器的测试当作完整代理链路测试。
 
 ### 平台要求
 
@@ -141,7 +158,7 @@ swift test
 ### 测试覆盖
 
 ```
-795+ tests | 158+ suites | 0 warnings
+772 tests | 160 suites
 
 入站:
   SOCKS5:               1 test
@@ -176,6 +193,7 @@ swift test
   UDP Association:      9 tests
 
 集成:
+  Proxy TCP Integration: 2 tests (SOCKS5 / HTTP CONNECT real TCP relay)
   Ecosystem Pipeline:   1 test
   Outbound Connection Pool: 26 tests
   Subscription Parser:  70 tests

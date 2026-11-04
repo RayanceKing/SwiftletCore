@@ -25,6 +25,30 @@
 @preconcurrency import NIOCore
 @preconcurrency import NIOPosix
 
+private final class RemovableSocks5Encoder: ChannelOutboundHandler,
+                                             RemovableChannelHandler,
+                                             @unchecked Sendable {
+    typealias OutboundIn = Socks5OutboundMessage
+    typealias OutboundOut = ByteBuffer
+
+    private let encoder = Socks5Encoder()
+
+    func write(
+        context: ChannelHandlerContext,
+        data: NIOAny,
+        promise: EventLoopPromise<Void>?
+    ) {
+        var buffer = context.channel.allocator.buffer(capacity: 32)
+        do {
+            try encoder.encode(data: unwrapOutboundIn(data), out: &buffer)
+            context.write(wrapOutboundOut(buffer), promise: promise)
+        } catch {
+            promise?.fail(error)
+            context.fireErrorCaught(error)
+        }
+    }
+}
+
 // MARK: - Server
 
 /// A high‑level SOCKS5 proxy server that manages the listening socket and
@@ -43,14 +67,22 @@ public final class Socks5Server: @unchecked Sendable {
 
     /// The bound listening channel, if `start()` has been called.
     private var channel: Channel?
+    private let upstreamConnector: @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
 
     // MARK: - Initialisation
 
     /// - Parameter group: The event‑loop group that will own the listening
     ///   socket and all child channels.  Use `NIOTSEventLoopGroup` for
     ///   Apple‑platform Network Extensions.
-    public init(group: EventLoopGroup) {
+    public init(
+        group: EventLoopGroup,
+        upstreamConnector: @escaping @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
+            = { eventLoop, target in
+                ProxyConnectionFactory().connect(on: eventLoop, target: target)
+            }
+    ) {
         self.group = group
+        self.upstreamConnector = upstreamConnector
     }
 
     // MARK: - Public API
@@ -78,16 +110,18 @@ public final class Socks5Server: @unchecked Sendable {
                 // Names match `Socks5PipelineName` constants so the relay
                 // reconfiguration can locate them deterministically.
                 channel.pipeline.addHandler(
-                    Socks5Decoder(),
+                    ByteToMessageHandler(Socks5Decoder()),
                     name: Socks5PipelineName.decoder
                 ).flatMap {
                     channel.pipeline.addHandler(
-                        Socks5Encoder(),
+                        RemovableSocks5Encoder(),
                         name: Socks5PipelineName.encoder
                     )
                 }.flatMap {
                     channel.pipeline.addHandler(
-                        Socks5InboundHandler(),
+                        Socks5InboundHandler(
+                            upstreamConnector: self.upstreamConnector
+                        ),
                         name: Socks5PipelineName.handler
                     )
                 }

@@ -145,6 +145,43 @@ struct ShadowsocksCipherTests {
             #expect(decrypted == chunks[i], "Chunk \(i) round‑trip mismatch")
         }
     }
+
+    @Test func standardStreamFramesRoundTripWhenConcatenated() throws {
+        let cipher = ShadowsocksCipher(type: .chacha20Poly1305,
+                                        password: "stream-framing-key")
+        let (salt, encSession) = cipher.newSession()
+        let chunks = [
+            Data("first".utf8),
+            Data([UInt8](repeating: 0x7F, count: 257)),
+            Data("last".utf8)
+        ]
+
+        var wire = Data()
+        for chunk in chunks {
+            wire.append(try encSession.encryptStreamChunk(plaintext: chunk))
+        }
+
+        let decSession = cipher.session(from: salt)
+        var decoded: [Data] = []
+        let tagLength = cipher.cipherType.tagLength
+        while !wire.isEmpty {
+            let lengthFrameSize = 2 + tagLength
+            #expect(wire.count >= lengthFrameSize)
+            let lengthFrame = Data(wire.prefix(lengthFrameSize))
+            wire.removeFirst(lengthFrameSize)
+            let length = try decSession.decryptStreamLength(ciphertext: lengthFrame)
+            let payloadFrameSize = length + tagLength
+            #expect(wire.count >= payloadFrameSize)
+            let payloadFrame = Data(wire.prefix(payloadFrameSize))
+            wire.removeFirst(payloadFrameSize)
+            decoded.append(try decSession.decryptStreamPayload(
+                ciphertext: payloadFrame,
+                length: length
+            ))
+        }
+
+        #expect(decoded == chunks)
+    }
 }
 
 // MARK: - Handler Simulation Tests

@@ -150,6 +150,7 @@ public struct Socks5Response: Sendable, Equatable {
 public enum Socks5InboundMessage: Sendable {
     case greeting(Socks5Greeting)
     case request(Socks5Request)
+    case raw(ByteBuffer)
 }
 
 /// Messages flowing **out of** the `Socks5InboundHandler` toward the client

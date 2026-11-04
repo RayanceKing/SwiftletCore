@@ -66,6 +66,20 @@ public actor SecureDNSRacingClient {
     /// Counter of failed resolution attempts (all servers exhausted).
     public private(set) var failureCount: Int = 0
 
+    // MARK: - Static Hosts (Local DNS Override)
+
+    /// A static host‑name → IP address mapping used for DNS short‑circuit.
+    /// Queries matching a host entry bypass network racing entirely and
+    /// return the mapped IP in sub‑millisecond time.
+    ///
+    /// Supports wildcard prefixes: `*.example.com` matches `sub.example.com`.
+    public var hosts: [String: String] = [:]
+
+    /// Convenience setter for the static hosts map.
+    public func setHosts(_ hosts: [String: String]) {
+        self.hosts = hosts
+    }
+
     // MARK: - URLSession
 
     /// The URLSession used for DoH requests.  Inject a mock session for
@@ -77,13 +91,16 @@ public actor SecureDNSRacingClient {
     /// - Parameters:
     ///   - servers: The upstream servers to race (default: Cloudflare,
     ///     Google, Quad9, AliDNS, AdGuard).
+    ///   - hosts: Optional static host → IP mapping for DNS short‑circuit.
     ///   - session: URLSession for DoH transports (default `.shared`).
     ///     Inject a mock session for testing.
     public init(
         servers: [SecureDNSServerProtocol] = SecureDNSServerConfiguration.allPresets,
+        hosts: [String: String] = [:],
         session: URLSession = .shared
     ) {
         self.servers = servers
+        self.hosts = hosts
         self.urlSession = session
     }
 
@@ -97,6 +114,11 @@ public actor SecureDNSRacingClient {
     /// - Throws: `SecureDNSError.allServersFailed` if no upstream
     ///   returns a valid answer within the timeout.
     public func resolveA(domain: String) async throws -> UInt32 {
+        // Short‑circuit: check static hosts first.
+        if let ip = resolveFromHosts(domain: domain) {
+            resolutionCount += 1
+            return ip
+        }
         let query = DNSPacketBuilder.buildAQuery(for: domain)
         let data = try await raceQuery(query, domain: domain)
         guard let addr = DNSPacketParser.firstA(from: data) else {
@@ -125,6 +147,12 @@ public actor SecureDNSRacingClient {
     /// - Throws: `SecureDNSError.allServersFailed` if no upstream
     ///   returns a valid answer within the timeout.
     public func resolveAAAA(domain: String) async throws -> IPv6Address {
+        // Short‑circuit: check static hosts first (IPv6 only).
+        if let ipString = hosts[domain.lowercased()], ipString.contains(":"),
+           let addr = parseIPv6String(ipString) {
+            resolutionCount += 1
+            return addr
+        }
         let query = DNSPacketBuilder.buildAAAAQuery(for: domain)
         let data = try await raceQuery(query, domain: domain)
         guard let addr = DNSPacketParser.firstAAAA(from: data) else {
@@ -232,6 +260,59 @@ public actor SecureDNSRacingClient {
         }
 
         return data
+    }
+
+    // MARK: - Static Hosts Resolution
+
+    /// Looks up a domain in the static hosts map, supporting exact match
+    /// and wildcard prefix patterns (`*.example.com`).
+    ///
+    /// - Parameter domain: Fully‑qualified domain name (lowercased).
+    /// - Returns: The IPv4 address as `UInt32`, or `nil` if no match.
+    private func resolveFromHosts(domain: String) -> UInt32? {
+        let lower = domain.lowercased()
+
+        // 1. Exact match.
+        if let ipStr = hosts[lower], let ip = ipv4FromString(ipStr) {
+            return ip
+        }
+
+        // 2. Wildcard match: `*.example.com` → `sub.example.com`.
+        for (pattern, ipStr) in hosts where pattern.hasPrefix("*.") {
+            let suffix = String(pattern.dropFirst(1))  // ".example.com"
+            if lower.hasSuffix(suffix), let ip = ipv4FromString(ipStr) {
+                return ip
+            }
+        }
+
+        return nil
+    }
+
+    /// Parses an IPv4 address string into a host‑byte‑order `UInt32`.
+    private func ipv4FromString(_ string: String) -> UInt32? {
+        let octets = string.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return nil }
+        var result: UInt32 = 0
+        for (i, octet) in octets.enumerated() {
+            guard let val = UInt8(octet) else { return nil }
+            result |= UInt32(val) << ((3 - i) * 8)
+        }
+        return result
+    }
+
+    /// Parses an IPv6 address string into an `IPv6Address`.
+    private func parseIPv6String(_ string: String) -> IPv6Address? {
+        // Minimal IPv6 parser for the short‑circuit path.
+        let groups = string.split(separator: ":", omittingEmptySubsequences: false)
+        guard groups.count == 8 else { return nil }
+        var parts: [UInt64] = []
+        for group in groups {
+            guard let val = UInt16(group, radix: 16) else { return nil }
+            parts.append(UInt64(val))
+        }
+        let upper = (parts[0] << 48) | (parts[1] << 32) | (parts[2] << 16) | parts[3]
+        let lower = (parts[4] << 48) | (parts[5] << 32) | (parts[6] << 16) | parts[7]
+        return IPv6Address(upper: upper, lower: lower)
     }
 
     // MARK: - Diagnostics

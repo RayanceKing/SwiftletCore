@@ -86,6 +86,11 @@ public actor SecureDNSRacingClient {
     /// testing; defaults to `URLSession.shared`.
     private let urlSession: URLSession
 
+    /// Optional injected DoQ transport for testing.  When `nil`, each DoQ
+    /// query creates its own real `NetworkQUICTransport` (one QUIC connection
+    /// per stream, per RFC 9250).
+    private let doqTransport: (any QUICTransport)?
+
     // MARK: - Initialisation
 
     /// - Parameters:
@@ -94,14 +99,19 @@ public actor SecureDNSRacingClient {
     ///   - hosts: Optional static host → IP mapping for DNS short‑circuit.
     ///   - session: URLSession for DoH transports (default `.shared`).
     ///     Inject a mock session for testing.
+    ///   - doqTransport: Optional QUIC transport for DoQ (default `nil` →
+    ///     real `NetworkQUICTransport`).  Inject a deterministic in‑process
+    ///     transport for testing.
     public init(
         servers: [SecureDNSServerProtocol] = SecureDNSServerConfiguration.allPresets,
         hosts: [String: String] = [:],
-        session: URLSession = .shared
+        session: URLSession = .shared,
+        doqTransport: (any QUICTransport)? = nil
     ) {
         self.servers = servers
         self.hosts = hosts
         self.urlSession = session
+        self.doqTransport = doqTransport
     }
 
     // MARK: - Public API
@@ -228,13 +238,18 @@ public actor SecureDNSRacingClient {
             return try await dohQuery(url: url, queryData: queryData)
 
         case .doq(let host, let port, let serverName):
-            // DoQ: currently delegates to the same server via its
-            // well‑known DoH endpoint.  Full QUIC transport is a
-            // future enhancement tracked in the roadmap.
-            _ = (host, port, serverName)
-            // Construct a DoH URL from the DoQ host.
-            let dohURL = URL(string: "https://\(host):\(port)/dns-query")!
-            return try await dohQuery(url: dohURL, queryData: queryData)
+            // RFC 9250 DNS-over-QUIC: one length-prefixed query on a
+            // bidirectional QUIC stream over ALPN `doq`.
+            let client = DoQClient(
+                transport: doqTransport,
+                timeout: perServerTimeout
+            )
+            return try await client.query(
+                host: host,
+                port: port,
+                serverName: serverName,
+                queryData: queryData
+            )
         }
     }
 

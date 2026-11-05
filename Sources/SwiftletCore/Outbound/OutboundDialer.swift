@@ -258,27 +258,28 @@ public enum OutboundProtocol: Sendable, Equatable {
     ///   - channelInitializer: A closure that installs protocol‑specific
     ///     handlers (Shadowsocks, VMess, Trojan, etc.) above the pool
     ///     bridge handler.
-    /// - Returns: An `EventLoopFuture<Channel>` resolving to the active,
-    ///   instrumented outbound channel.
+    ///   - session: The real session context created at the inbound edge.
+    ///     Pool reuse is attributed to this ID, not a placeholder UUID.
+    ///   - instrumentation: Diagnostics coordinator owning the pool and
+    ///     tracker (injectable for isolated tests).
+    /// - Returns: An active, instrumented outbound channel.
     public func connectPooled(
         using group: EventLoopGroup,
         to host: String,
         port: Int,
         configuration: ProxyNodeConfiguration,
-        channelInitializer: @escaping @Sendable (Channel) -> EventLoopFuture<Void>
+        channelInitializer: @escaping @Sendable (Channel) -> EventLoopFuture<Void>,
+        session: SessionContext,
+        instrumentation: SessionInstrumentation = .shared
     ) async throws -> Channel {
         let loop = group.next()
 
         // ---- Hot path: try the pool first -------------------------------
-        if let pooled = await OutboundConnectionPool.shared.acquireChannel(
+        if let pooled = await instrumentation.pool.acquireChannel(
             for: configuration, on: loop
         ) {
-            // Diagnostic: mark pool reuse (fire-and-forget).
-            Task {
-                await SessionDiagnosticsTracker.shared.markPoolReused(
-                    id: UUID()  // placeholder — real impl ties to session ID
-                )
-            }
+            // Diagnostic: attribute the reuse to the *real* session ID.
+            await instrumentation.recordPoolReuse(for: session)
             // Locate the bridge handler and mark it as leased.
             if let bridge = try? await pooled.pipeline.handler(
                 type: ProxyChannelPoolBridgeHandler.self

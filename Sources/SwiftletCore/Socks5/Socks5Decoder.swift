@@ -3,9 +3,9 @@
 //  Socks5Decoder.swift
 //  SwiftletCore — SOCKS5 Frame Decoder
 //
-//  A `ByteToMessageDecoder` that incrementally parses the two‑phase SOCKS5
-//  client handshake (greeting → request) directly from the wire.  It enforces
-//  strict RFC 1928 compliance and avoids buffer‑overflow or memory‑leak risks
+//  A `ByteToMessageDecoder` that incrementally parses the two-phase SOCKS5
+//  client handshake (greeting -> request) directly from the wire.  It enforces
+//  strict RFC 1928 compliance and avoids buffer-overflow or memory-leak risks
 //  by leveraging SwiftNIO's safe `ByteBuffer` read API exclusively — no raw
 //  pointers are used.
 //
@@ -14,15 +14,16 @@
 //  1. **Greeting**   `[VER=0x05 | NMETHODS | METHODS…]`
 //  2. **Request**    `[VER=0x05 | CMD | RSV=0x00 | ATYP | DST.ADDR | DST.PORT]`
 //
-//  Each successfully parsed message is fired into the pipeline as a
-//  `Socks5InboundMessage` so the downstream `Socks5InboundHandler` can
-//  implement the state machine without worrying about wire‑format details.
+//  After a CONNECT request the decoder enters `raw` mode so that any payload
+//  coalesced with the request is forwarded into the TCP relay. For BIND and
+//  UDP ASSOCIATE the control TCP connection must stay open but must NOT become
+//  a raw relay, so the decoder switches to `controlIdle` instead.
 //
 //===----------------------------------------------------------------------===//
 
 @preconcurrency import NIOCore
 
-/// Incremental, two‑phase decoder for the SOCKS5 client handshake.
+/// Incremental, two-phase decoder for the SOCKS5 client handshake.
 ///
 /// This decoder is **not** shareable across channels — it carries mutable
 /// parsing state.  A fresh instance must be installed for every inbound
@@ -36,11 +37,16 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
 
     // MARK: - Internal Decode State
 
-    /// Tracks which RFC‑1928 frame the decoder is currently expecting.
+    /// Tracks which RFC-1928 frame the decoder is currently expecting.
     private enum Phase {
         case greeting
         case request
+        /// CONNECT: pass every subsequent byte through as raw relay data.
         case raw
+        /// BIND / UDP ASSOCIATE: the control TCP connection stays open but
+        /// carries no more SOCKS5 frames and must NOT enter raw relay mode.
+        /// Any stray inbound bytes are discarded.
+        case controlIdle
     }
 
     private var phase: Phase = .greeting
@@ -63,6 +69,13 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
             let data = buffer.readSlice(length: buffer.readableBytes)!
             context.fireChannelRead(wrapInboundOut(.raw(data)))
             return .continue
+        case .controlIdle:
+            // The control connection is only a lifetime handle for BIND /
+            // UDP ASSOCIATE. Consume (and discard) any unexpected bytes so
+            // the accumulator cannot grow without bound, and never fire
+            // them downstream as raw relay data.
+            buffer.moveReaderIndex(forwardBy: buffer.readableBytes)
+            return .needMoreData
         }
     }
 
@@ -152,14 +165,14 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
     /// +----+-----+-------+------+----------+----------+
     /// ```
     /// Address lengths:
-    ///  - IPv4:   4 bytes → 10 bytes total (4‑byte header + 4‑byte addr + 2‑byte port)
+    ///  - IPv4:   4 bytes → 10 bytes total (4-byte header + 4-byte addr + 2-byte port)
     ///  - Domain:  1 + len →  7 + len bytes total
     ///  - IPv6:  16 bytes → 22 bytes total
     private func decodeRequest(
         context: ChannelHandlerContext,
         buffer: inout ByteBuffer
     ) throws -> DecodingState {
-        // Need the 4‑byte fixed header: VER + CMD + RSV + ATYP.
+        // Need the 4-byte fixed header: VER + CMD + RSV + ATYP.
         guard buffer.readableBytes >= 4 else {
             return .needMoreData
         }
@@ -198,7 +211,7 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
             throw Socks5Error.invalidAddressType(atypRaw)
         }
 
-        // Consume the 4‑byte fixed header.
+        // Consume the 4-byte fixed header.
         buffer.moveReaderIndex(forwardBy: 4)
 
         // --- DST.ADDR + DST.PORT -----------------------------------------
@@ -210,14 +223,14 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
             // IPv4: 4 address bytes + 2 port bytes.
             guard buffer.readableBytes >= 6 else { return .needMoreData }
 
-            let octets = buffer.readBytes(length: 4)!                // safe — we checked ≥ 6
+            let octets = buffer.readBytes(length: 4)!                // safe — we checked >= 6
             let address = octets.map { String($0) }.joined(separator: ".")
             let port    = buffer.readInteger(as: UInt16.self)!       // safe
             target = .ipv4(address: address, port: Int(port))
 
         case .domainName:
             // Domain: 1 length byte | N domain bytes | 2 port bytes.
-            // Minimum total beyond the 4‑byte header = 1 + 1 + 2 = 4 bytes.
+            // Minimum total beyond the 4-byte header = 1 + 1 + 2 = 4 bytes.
             guard buffer.readableBytes >= 1 else { return .needMoreData }
 
             let domainLenIndex = buffer.readerIndex
@@ -247,7 +260,7 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
 
             let bytes = buffer.readBytes(length: 16)!
             // Format the 16 raw bytes as a compressed IPv6 string.
-            let address = Socks5Decoder.formatIPv6(bytes)
+            let address = Socks5AddressEncoder.formatIPv6(bytes)
             let port    = buffer.readInteger(as: UInt16.self)!
             target = .ipv6(address: address, port: Int(port))
         }
@@ -255,73 +268,10 @@ public final class Socks5Decoder: ByteToMessageDecoder, RemovableChannelHandler,
         // Deliver the parsed request downstream.
         let request = Socks5Request(command: command, target: target)
         context.fireChannelRead(wrapInboundOut(.request(request)))
-        phase = .raw
+
+        // Only CONNECT turns the control connection into a raw TCP relay.
+        // BIND / UDP ASSOCIATE keep the control channel open but idle.
+        phase = (command == .connect) ? .raw : .controlIdle
         return .continue
-    }
-
-    // MARK: - IPv6 Formatting Helper
-
-    /// Converts 16 raw network‑order bytes into a standard colon‑separated,
-    /// zero‑compressed IPv6 string (e.g. `"::1"`, `"fe80::1"`).
-    ///
-    /// This avoids pulling in a full IP‑address library for a single
-    /// formatting operation.
-    private static func formatIPv6(_ bytes: [UInt8]) -> String {
-        precondition(bytes.count == 16, "IPv6 address must be exactly 16 bytes")
-
-        // Convert to 8 groups of 16‑bit values in network byte order.
-        let groups: [UInt16] = stride(from: 0, to: 16, by: 2).map { i in
-            (UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1])
-        }
-
-        // Find the longest run of consecutive zero groups for `::` compression.
-        var bestStart = -1
-        var bestLen  = 0
-        var curStart = -1
-        var curLen   = 0
-
-        for (i, group) in groups.enumerated() {
-            if group == 0 {
-                if curStart == -1 { curStart = i }
-                curLen += 1
-            } else {
-                if curLen > bestLen {
-                    (bestStart, bestLen) = (curStart, curLen)
-                }
-                curStart = -1
-                curLen   = 0
-            }
-        }
-        if curLen > bestLen {
-            (bestStart, bestLen) = (curStart, curLen)
-        }
-
-        // Only compress runs longer than 1 zero group (per RFC 5952 §4.2.2).
-        if bestLen <= 1 {
-            // No compression — render all 8 groups.
-            return groups.map { String(format: "%x", $0) }.joined(separator: ":")
-        }
-
-        var parts: [String] = []
-
-        // Groups before the compressed run.
-        if bestStart > 0 {
-            for i in 0 ..< bestStart {
-                parts.append(String(format: "%x", groups[i]))
-            }
-        }
-
-        // The `::` compression marker.
-        parts.append("")
-
-        // Groups after the compressed run.
-        let afterEnd = bestStart + bestLen
-        if afterEnd < 8 {
-            for i in afterEnd ..< 8 {
-                parts.append(String(format: "%x", groups[i]))
-            }
-        }
-
-        return parts.joined(separator: ":")
     }
 }

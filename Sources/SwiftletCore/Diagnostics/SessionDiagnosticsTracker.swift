@@ -315,6 +315,13 @@ public actor SessionDiagnosticsTracker {
             .map { $0 }
     }
 
+    /// Returns a single snapshot by ID, including already-closed sessions.
+    /// Used by the main-path instrumentation to attribute a pool hit and a
+    /// route change to one real session.
+    public func snapshot(for id: UUID) -> SessionSnapshot? {
+        snapshots[id]
+    }
+
     /// The total number of active sessions.
     public var activeCount: Int { activeOrder.count }
 

@@ -25,13 +25,18 @@ import Foundation
 /// Wraps / unwraps Hysteria 2 frames on a `DatagramChannel`.
 ///
 /// - Important: Not shareable — one instance per UDP channel.
-public final class Hysteria2ClientHandler: ChannelInboundHandler,
+public final class Hysteria2ClientHandler: ChannelDuplexHandler,
                                             RemovableChannelHandler,
                                             @unchecked Sendable {
 
-    public typealias InboundIn  = AddressedEnvelope<ByteBuffer>
-    public typealias InboundOut = AddressedEnvelope<ByteBuffer>
+    public typealias InboundIn   = AddressedEnvelope<ByteBuffer>
+    public typealias InboundOut  = AddressedEnvelope<ByteBuffer>
+    public typealias OutboundIn  = ByteBuffer
     public typealias OutboundOut = AddressedEnvelope<ByteBuffer>
+
+    /// Frame kind used for outbound writes.  UDP sessions should set this
+    /// to `.udpData` before the first write.
+    public var outboundFrameType: Hysteria2FrameType = .tcpData
 
     // MARK: - Configuration
 
@@ -49,9 +54,19 @@ public final class Hysteria2ClientHandler: ChannelInboundHandler,
 
     // MARK: - Initialisation
 
-    /// - Parameter sessionID: The Hysteria 2 session identifier.
-    public init(sessionID: UInt16) {
+    /// - Parameters:
+    ///   - sessionID: The Hysteria 2 session identifier.
+    ///   - remoteAddress: Peer address used for outbound datagrams.  May
+    ///     be omitted when it will be learned from the first inbound
+    ///     datagram, but outbound-only sessions must supply it.
+    public init(sessionID: UInt16, remoteAddress: SocketAddress? = nil) {
         self.sessionID = sessionID
+        self.remoteAddress = remoteAddress
+    }
+
+    /// Updates the peer address used for outbound framing.
+    public func setRemoteAddress(_ address: SocketAddress) {
+        self.remoteAddress = address
     }
 
     // MARK: - ChannelInboundHandler (Reads from UDP socket)
@@ -110,52 +125,40 @@ public final class Hysteria2ClientHandler: ChannelInboundHandler,
 
     // MARK: - ChannelOutboundHandler (Writes to UDP socket)
 
-    /// Wraps outbound payload bytes into a Hysteria 2 TCP data frame
-    /// and sends them to the remote address as a UDP datagram.
-//    public func write(
-//        context: ChannelHandlerContext,
-//        data: NIOAny,
-//        promise: EventLoopPromise<Void>?
-//    ) {
-//        var buffer = unwrapOutboundIn(data)
-//        guard let payload = buffer.readBytes(length: buffer.readableBytes) else {
-//            promise?.succeed(())
-//            return
-//        }
-//
-//        let frame = Hysteria2Frame.tcpData(
-//            streamID: sessionID,
-//            payload: Data(payload)
-//        )
-//        var frameData = Hysteria2FrameBuilder.build(frame)
-//
-//        // Apply padding obfuscation.
-//        if obfuscationEnabled {
-//            var padBuffer = ByteBuffer(bytes: frameData)
-//            Hysteria2Obfuscator.obfuscatePayload(
-//                &padBuffer,
-//                maxPadding: maxObfuscationPadding
-//            )
-//            if let padded = padBuffer.readBytes(length: padBuffer.readableBytes) {
-//                frameData = Data(padded)
-//            }
-//        }
-//
-//        guard let remoteAddr = remoteAddress else {
-//            promise?.fail(Hysteria2Error.noRemoteAddress)
-//            return
-//        }
-//
-//        var outBuffer = context.channel.allocator.buffer(
-//            capacity: frameData.count
-//        )
-//        outBuffer.writeBytes(frameData)
-//        let envelope = AddressedEnvelope(
-//            remoteAddress: remoteAddr,
-//            data: outBuffer
-//        )
-//        context.write(wrapOutboundOut(envelope), promise: promise)
-//    }
+    /// Wraps outbound payload bytes into a Hysteria 2 data frame and
+    /// sends them to the remote peer as a UDP datagram.
+    ///
+    /// `buildFrame` performs both framing and Salamander padding, so this
+    /// path is the exact inverse of `channelRead`: a raw `ByteBuffer` from
+    /// the upper layer becomes an `AddressedEnvelope<ByteBuffer>` on the
+    /// datagram socket.
+    public func write(
+        context: ChannelHandlerContext,
+        data: NIOAny,
+        promise: EventLoopPromise<Void>?
+    ) {
+        var buffer = unwrapOutboundIn(data)
+        guard let payload = buffer.readBytes(length: buffer.readableBytes) else {
+            promise?.succeed(())
+            return
+        }
+
+        guard let remoteAddr = remoteAddress else {
+            promise?.fail(Hysteria2Error.noRemoteAddress)
+            return
+        }
+
+        let framed = buildFrame(
+            allocator: context.channel.allocator,
+            payload: Data(payload),
+            frameType: outboundFrameType
+        )
+        let envelope = AddressedEnvelope(
+            remoteAddress: remoteAddr,
+            data: framed
+        )
+        context.write(wrapOutboundOut(envelope), promise: promise)
+    }
 
     // MARK: - Convenience: Build a framed datagram
 

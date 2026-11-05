@@ -86,6 +86,74 @@ public enum RoutingRule: Sendable, Equatable {
     }
 }
 
+// MARK: - Routing Policy Binding
+
+/// Associates a routing rule's textual target with a named proxy policy.
+///
+/// `RoutingDecision` only carries `.direct` / `.proxy` / `.block`, so the
+/// group name written as the third column of a `[Rule]` line
+/// (e.g. `DOMAIN-SUFFIX, google.com, AutoGroup`) would otherwise be lost.
+/// These bindings preserve it, allowing the outbound factory to resolve the
+/// *specific* group a rule selected instead of always using one global
+/// default group.
+public struct RoutingPolicyBinding: Sendable, Equatable {
+    public enum MatchKind: String, Sendable, Equatable {
+        /// Matches an exact domain or any subdomain of `pattern`.
+        case domainSuffix
+        /// Matches when the domain contains `pattern`.
+        case domainKeyword
+        /// Catch-all used when nothing more specific matched.
+        case final
+    }
+
+    public let kind: MatchKind
+    /// Domain suffix / keyword.  Empty for `.final`.
+    public let pattern: String
+    /// The proxy group (or bare node) name selected by this rule.
+    public let groupName: String
+
+    public init(kind: MatchKind, pattern: String = "", groupName: String) {
+        self.kind = kind
+        self.pattern = pattern
+        self.groupName = groupName
+    }
+}
+
+extension Array where Element == RoutingPolicyBinding {
+
+    /// Resolves the policy name for a domain from an ordered binding list.
+    ///
+    /// Longest matching suffix wins (ties keep declaration order), then the
+    /// first matching keyword, then `.final`.  Pure and synchronous so it
+    /// can be used both inside the `RoutingEngine` actor and directly by an
+    /// outbound factory without an actor hop.
+    public func matchingPolicy(forDomain domain: String?) -> String? {
+        let final = first { $0.kind == .final }?.groupName
+        guard let domain, !domain.isEmpty else { return final }
+
+        var bestSuffix: RoutingPolicyBinding?
+        for binding in self where binding.kind == .domainSuffix {
+            guard !binding.pattern.isEmpty else { continue }
+            let pattern = binding.pattern
+            let matches = domain == pattern
+                || domain.hasSuffix("." + pattern)
+                || domain.hasSuffix(pattern)
+            guard matches else { continue }
+            if bestSuffix == nil || pattern.count > bestSuffix!.pattern.count {
+                bestSuffix = binding
+            }
+        }
+        if let bestSuffix { return bestSuffix.groupName }
+
+        if let keyword = first(where: {
+            $0.kind == .domainKeyword && domain.contains($0.pattern)
+        }) {
+            return keyword.groupName
+        }
+        return final
+    }
+}
+
 // MARK: - Routing Rule Evaluation Context
 
 /// Contextual information passed to rule evaluation for multi‑dimension

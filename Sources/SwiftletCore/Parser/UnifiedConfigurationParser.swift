@@ -42,14 +42,27 @@ import Foundation
 
 /// The structured output of parsing a configuration profile.
 public struct UnifiedConfigurationResult: Sendable, CustomStringConvertible {
-    /// All parsed proxy node configurations.
+    /// All parsed proxy node configurations, in declaration order.
     public var nodes: [ProxyNodeConfiguration] = []
+
+    /// Node name → configuration.  `[Proxy Group]` options and `[Rule]`
+    /// policy targets refer to nodes by name, so the parser must retain
+    /// the names that `ProxyNodeConfiguration` itself does not carry.
+    public var namedNodes: [String: ProxyNodeConfiguration] = [:]
 
     /// All parsed routing rules.
     public var rules: [RoutingRule] = []
 
     /// Parsed proxy groups (for dynamic routing).
     public var proxyGroups: [ParsedProxyGroup] = []
+
+    /// Rule → policy group bindings.  Preserves the group name written as
+    /// the third column of a `[Rule]` line, which `RoutingDecision` cannot
+    /// represent.
+    public var policyBindings: [RoutingPolicyBinding] = []
+
+    /// The group used for `.proxy` decisions when no rule names one.
+    public var defaultGroupName: String?
 
     /// Static host‑name → IP address mappings (from `[Host]` block).
     public var hosts: [String: String] = [:]
@@ -76,6 +89,39 @@ public struct UnifiedConfigurationResult: Sendable, CustomStringConvertible {
     /// Adds a diagnostic message.
     internal mutating func warn(_ message: String) {
         diagnostics.append("[Parser] \(message)")
+    }
+
+    /// Materialises the parsed `[Proxy Group]` blocks into actor instances
+    /// that can be registered with `RoutingEngine`.
+    ///
+    /// `url-test` groups with a usable test URL become `.urlTest`; groups
+    /// with a missing/invalid URL and the not-yet-implemented `fallback` /
+    /// `load-balance` strategies degrade to `.select` (manual selection)
+    /// rather than silently fabricating latency data.
+    public func makeProxyGroups() -> [ProxyGroup] {
+        proxyGroups.compactMap { parsed in
+            guard !parsed.options.isEmpty else { return nil }
+
+            let groupType: ProxyGroupType
+            if parsed.type == "url-test",
+               let urlString = parsed.url,
+               let url = URL(string: urlString),
+               url.scheme != nil, url.host != nil {
+                groupType = .urlTest(
+                    url: url,
+                    interval: parsed.interval,
+                    tolerance: parsed.tolerance
+                )
+            } else {
+                groupType = .select
+            }
+
+            return ProxyGroup(
+                name: parsed.name,
+                type: groupType,
+                options: parsed.options
+            )
+        }
     }
 }
 
@@ -159,7 +205,23 @@ public enum UnifiedConfigurationParser {
         }
 
         flushBlock()
+        result.defaultGroupName = Self.defaultGroup(from: result.proxyGroups)
         return result
+    }
+
+    /// Picks the group consulted for `.proxy` decisions that no rule bound
+    /// to a specific group.  Common profile conventions win first, then
+    /// the first dynamic group, then plain declaration order.
+    private static func defaultGroup(from groups: [ParsedProxyGroup]) -> String? {
+        guard !groups.isEmpty else { return nil }
+        let conventional = ["proxy", "default", "auto", "select"]
+        if let match = groups.first(where: {
+            conventional.contains($0.name.lowercased())
+        }) { return match.name }
+        if let dynamic = groups.first(where: {
+            $0.type == "url-test" || $0.type == "fallback"
+        }) { return dynamic.name }
+        return groups.first?.name
     }
 
     // MARK: - Plugin Parser
@@ -246,6 +308,9 @@ public enum UnifiedConfigurationParser {
 
             if let node = parseProxyNode(name: String(name), parts: parts, into: &result) {
                 result.nodes.append(node)
+                // Keep the declared name: policy groups and rule targets
+                // address nodes by this name.
+                result.namedNodes[String(name)] = node
             }
         }
     }
@@ -668,6 +733,12 @@ public enum UnifiedConfigurationParser {
         _ lines: [String],
         into result: inout UnifiedConfigurationResult
     ) {
+        // Built-in verdict keywords.  Any other target is a policy group
+        // (or bare node) name and must survive into `policyBindings`.
+        let reservedTargets: Set<String> = [
+            "DIRECT", "REJECT", "BLOCK", "PROXY", "FINAL", "MATCH", ""
+        ]
+
         for line in lines {
             let parts = splitCommaSeparated(line)
 
@@ -677,9 +748,17 @@ public enum UnifiedConfigurationParser {
             }
 
             let ruleType = parts[0].uppercased()
-            let targetStr = parts.count >= 3
-                ? parts[2].trimmingCharacters(in: .whitespaces).uppercased()
-                : "PROXY"
+            let isFinal = ruleType == "FINAL" || ruleType == "MATCH"
+
+            // FINAL / MATCH carry the target in the *second* column; all
+            // other rules use the third.  Previously FINAL,DIRECT was
+            // silently misread as the default PROXY verdict.
+            let rawTarget: String = isFinal
+                ? parts[1].trimmingCharacters(in: .whitespaces)
+                : (parts.count >= 3
+                    ? parts[2].trimmingCharacters(in: .whitespaces)
+                    : "PROXY")
+            let targetStr = rawTarget.uppercased()
 
             let decision: RoutingDecision = targetStr == "DIRECT" ? .direct
                 : targetStr == "REJECT" || targetStr == "BLOCK" ? .block
@@ -727,6 +806,27 @@ public enum UnifiedConfigurationParser {
 
             default:
                 result.warn("Unknown rule type: \(ruleType)")
+            }
+
+            // Preserve the policy group (or bare node) name selected by
+            // this rule.  `RoutingDecision` has no slot for it, so without
+            // this binding every proxy decision would collapse onto one
+            // global default group.
+            guard !reservedTargets.contains(targetStr) else { continue }
+            let bindingKind: RoutingPolicyBinding.MatchKind?
+            switch ruleType {
+            case "DOMAIN-SUFFIX", "DOMAIN":  bindingKind = .domainSuffix
+            case "DOMAIN-KEYWORD", "GEOIP": bindingKind = .domainKeyword
+            case "FINAL", "MATCH":          bindingKind = .final
+            default:                        bindingKind = nil
+            }
+            if let bindingKind {
+                result.policyBindings.append(RoutingPolicyBinding(
+                    kind: bindingKind,
+                    pattern: bindingKind == .final
+                        ? "" : parts[1].trimmingCharacters(in: .whitespaces),
+                    groupName: rawTarget
+                ))
             }
         }
     }
@@ -895,8 +995,13 @@ extension UnifiedConfigurationResult {
     public func merging(_ other: UnifiedConfigurationResult) -> UnifiedConfigurationResult {
         var merged = self
         merged.nodes.append(contentsOf: other.nodes)
+        merged.namedNodes.merge(other.namedNodes) { _, new in new }
         merged.rules.append(contentsOf: other.rules)
         merged.proxyGroups.append(contentsOf: other.proxyGroups)
+        merged.policyBindings.append(contentsOf: other.policyBindings)
+        if merged.defaultGroupName == nil {
+            merged.defaultGroupName = other.defaultGroupName
+        }
         merged.hosts.merge(other.hosts) { _, new in new }
         merged.scriptConfigs.append(contentsOf: other.scriptConfigs)
         merged.dnsServers.append(contentsOf: other.dnsServers)

@@ -69,6 +69,11 @@ public final class Socks5Server: @unchecked Sendable {
     private var channel: Channel?
     private let upstreamConnector: @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
 
+    /// Optional session-aware connector.  When supplied, the real client
+    /// socket address and a stable session UUID are threaded through the
+    /// outbound factory into the diagnostics tracker and connection pool.
+    private let sessionConnector: SwiftletSessionUpstreamConnector?
+
     // MARK: - Initialisation
 
     /// - Parameter group: The event‑loop group that will own the listening
@@ -79,10 +84,12 @@ public final class Socks5Server: @unchecked Sendable {
         upstreamConnector: @escaping @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
             = { eventLoop, target in
                 ProxyConnectionFactory().connect(on: eventLoop, target: target)
-            }
+            },
+        sessionConnector: SwiftletSessionUpstreamConnector? = nil
     ) {
         self.group = group
         self.upstreamConnector = upstreamConnector
+        self.sessionConnector = sessionConnector
     }
 
     // MARK: - Public API
@@ -106,24 +113,33 @@ public final class Socks5Server: @unchecked Sendable {
             )
             // ---- Child channel pipeline ---------------------------------
             .childChannelInitializer { channel in
-                // Install the SOCKS5 codec and handshake handler.
-                // Names match `Socks5PipelineName` constants so the relay
-                // reconfiguration can locate them deterministically.
-                channel.pipeline.addHandler(
-                    ByteToMessageHandler(Socks5Decoder()),
-                    name: Socks5PipelineName.decoder
-                ).flatMap {
-                    channel.pipeline.addHandler(
+                // `childChannelInitializer` always runs on the channel's
+                // event loop, so the synchronous pipeline operations are
+                // safe here.  They also avoid NIO's `Sendable` requirement
+                // on `ByteToMessageHandler`, whose conformance is explicitly
+                // unavailable under Swift 6 strict concurrency.
+                let upstream = self.upstreamConnector
+                let sessionConnector = self.sessionConnector
+                do {
+                    let ops = channel.pipeline.syncOperations
+                    try ops.addHandler(
+                        ByteToMessageHandler(Socks5Decoder()),
+                        name: Socks5PipelineName.decoder
+                    )
+                    try ops.addHandler(
                         RemovableSocks5Encoder(),
                         name: Socks5PipelineName.encoder
                     )
-                }.flatMap {
-                    channel.pipeline.addHandler(
+                    try ops.addHandler(
                         Socks5InboundHandler(
-                            upstreamConnector: self.upstreamConnector
+                            upstreamConnector: upstream,
+                            sessionConnector: sessionConnector
                         ),
                         name: Socks5PipelineName.handler
                     )
+                    return channel.eventLoop.makeSucceededVoidFuture()
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
                 }
             }
             // ---- Child channel options ----------------------------------

@@ -53,13 +53,19 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
 
     private let upstreamConnector: @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
 
+    /// Session-aware connector used when the caller can supply a real
+    /// `SessionContext` (client socket address + stable UUID).
+    private let sessionConnector: SwiftletSessionUpstreamConnector?
+
     public init(
         upstreamConnector: @escaping @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel>
             = { eventLoop, target in
                 ProxyConnectionFactory().connect(on: eventLoop, target: target)
-            }
+            },
+        sessionConnector: SwiftletSessionUpstreamConnector? = nil
     ) {
         self.upstreamConnector = upstreamConnector
+        self.sessionConnector = sessionConnector
     }
 
     // MARK: - State
@@ -186,10 +192,19 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
         parseBuffer = Data()
         let clientChannel = context.channel
         let clientPipeline = context.pipeline
-        upstreamConnector(
-            context.eventLoop,
-            ProxyTarget(host: connectTarget.host, port: connectTarget.port)
-        ).whenComplete { [weak self] result in
+        let proxyTarget = ProxyTarget(
+            host: connectTarget.host, port: connectTarget.port
+        )
+        let future: EventLoopFuture<Channel>
+        if let sessionConnector {
+            let session = SessionContext.inbound(
+                .httpConnect, channel: context.channel, target: proxyTarget
+            )
+            future = sessionConnector(context.eventLoop, proxyTarget, session)
+        } else {
+            future = upstreamConnector(context.eventLoop, proxyTarget)
+        }
+        future.whenComplete { [weak self] result in
             guard let self, clientChannel.isActive else {
                 if case .success(let channel) = result {
                     channel.close(mode: .all, promise: nil)
@@ -201,7 +216,9 @@ public final class HTTPInboundHandler: ChannelInboundHandler,
             case .success(let remoteChannel):
                 let relay = Socks5RelayHandler(peerChannel: remoteChannel)
                 let remoteRelay = Socks5RelayHandler(peerChannel: clientChannel)
-                remoteChannel.pipeline.addHandler(remoteRelay).whenComplete { pipelineResult in
+                remoteChannel.pipeline.addHandler(
+                    remoteRelay, name: Socks5PipelineName.relay
+                ).whenComplete { pipelineResult in
                     guard case .success = pipelineResult else {
                         remoteChannel.close(mode: .all, promise: nil)
                         clientChannel.close(mode: .all, promise: nil)

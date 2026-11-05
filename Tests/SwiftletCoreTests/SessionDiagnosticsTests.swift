@@ -194,7 +194,7 @@ final class SessionDiagnosticsTrackerTests: XCTestCase {
         let tracker = SessionDiagnosticsTracker()
 
         let id1 = await tracker.trackNewSession(inbound: .tun, client: "a", target: "t1")
-        let id2 = await tracker.trackNewSession(inbound: .tun, client: "b", target: "t2")
+        await tracker.trackNewSession(inbound: .tun, client: "b", target: "t2")
 
         await tracker.closeSession(id: id1)
 

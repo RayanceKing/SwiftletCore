@@ -123,6 +123,26 @@ public final class SwiftletEngine: @unchecked Sendable {
     /// The outbound connection pool (channel reuse).
     private var connectionPool: OutboundConnectionPool?
 
+    /// Main-path diagnostics: session tracker, connection pool and PCAP tap.
+    /// Exposed so a host app can enable capture or query live snapshots.
+    public var instrumentation: SessionInstrumentation = .shared
+
+    /// Connection reuse policy applied by the unified outbound factory.
+    public var reusePolicy: ConnectionReusePolicy = .disabled
+
+    /// Optional replayable session pipeline required by `.optIn` reuse.
+    public var reusableSession: ReusableOutboundSession?
+
+    /// The unified outbound pipeline shared by every inbound path.
+    public private(set) var outboundFactory: OutboundPipelineFactory?
+
+    /// Optional Fake-IP pool used for domain restoration on outbound dials.
+    public private(set) var fakeIPManager: FakeIPPoolManager?
+
+    /// Policy groups with an active url-test probe loop.  Retained so
+    /// `shutdown()` can cancel their background tasks.
+    private var policyGroups: [ProxyGroup] = []
+
     // MARK: - Channel References
 
     /// The SOCKS5 inbound server channel.
@@ -163,7 +183,12 @@ public final class SwiftletEngine: @unchecked Sendable {
         nodes: [ProxyNodeConfiguration],
         rules: [RoutingRule],
         localSocksPort: UInt16 = 1080,
-        localHttpPort: UInt16 = 8080
+        localHttpPort: UInt16 = 8080,
+        namedNodes: [String: ProxyNodeConfiguration] = [:],
+        defaultGroupName: String? = nil,
+        fakeIPManager: FakeIPPoolManager? = nil,
+        proxyGroups: [ProxyGroup] = [],
+        policyBindings: [RoutingPolicyBinding] = []
     ) async throws {
         guard state == .idle || state == .stopped else {
             throw SwiftletEngineError.alreadyRunning
@@ -174,6 +199,7 @@ public final class SwiftletEngine: @unchecked Sendable {
         self.rules = rules
         self.localSocksPort = localSocksPort
         self.localHttpPort = localHttpPort
+        self.fakeIPManager = fakeIPManager
 
         // ---- 1.  Event loop group ---------------------------------------
         let elg = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -188,54 +214,64 @@ public final class SwiftletEngine: @unchecked Sendable {
         self.routingEngine = re
 
         // ---- 4.  Connection pool ----------------------------------------
-        let pool = OutboundConnectionPool.shared
+        let pool = instrumentation.pool
         self.connectionPool = pool
 
-        // ---- 5.  Prime routing table ------------------------------------
+        // ---- 5.  Prime routing table + policy groups --------------------
         for rule in rules {
             await re.add(rule: rule)
         }
+        if let fakeIPManager {
+            await re.setFakeIPManager(fakeIPManager)
+        }
+        for binding in policyBindings {
+            await re.registerPolicy(binding)
+        }
+        for group in proxyGroups {
+            await re.registerGroup(group)
+        }
 
-        // ---- 6.  Bootstrap inbound servers ------------------------------
-        do {
-            // SOCKS5 server.
-            let node = nodes.first
-            let routing = re
-            let connector: @Sendable (EventLoop, ProxyTarget) -> EventLoopFuture<Channel> = {
-                eventLoop, target in
-                let promise = eventLoop.makePromise(of: Channel.self)
-                Task {
-                    let ip = try? CIDRParser.parseIPv4Address(target.host)
-                    let decision = await routing.route(
-                        domain: ip == nil ? target.host : nil,
-                        ip: ip
-                    )
-                    switch decision {
-                    case .block:
-                        promise.fail(ProxyConnectionError.blocked(target.host))
-                    case .direct:
-                        ProxyConnectionFactory().connect(
-                            on: eventLoop,
-                            target: target
-                        ).cascade(to: promise)
-                    case .proxy:
-                        guard let node else {
-                            promise.fail(
-                                ProxyConnectionError.unsupportedNode("no configured node")
-                            )
-                            return
-                        }
-                        ProxyConnectionFactory(node: node).connect(
-                            on: eventLoop,
-                            target: target
-                        ).cascade(to: promise)
-                    }
-                }
-                return promise.futureResult
+        // ---- 5b. Real latency probes for url-test groups ----------------
+        // The probe dials each candidate through the same
+        // ProxyConnectionFactory that carries production traffic.  Without
+        // an injected probe a url-test group reports every candidate
+        // unreachable instead of inventing a synthetic RTT.
+        if !proxyGroups.isEmpty {
+            self.policyGroups = proxyGroups
+            let probe = ProxyNodeLatencyProbe.make(
+                group: elg,
+                namedNodes: namedNodes
+            )
+            for group in proxyGroups {
+                await group.setProbe(probe)
+                await group.startProbing()
             }
+        }
+
+        // ---- 6.  Unified outbound pipeline ------------------------------
+        // Both inbound listeners and the TUN path must dial through this
+        // factory so routing and the protocol handler chain stay identical.
+        let factory = OutboundPipelineFactory(
+            nodes: nodes,
+            namedNodes: namedNodes,
+            routingEngine: re,
+            defaultGroupName: defaultGroupName,
+            fakeIPManager: fakeIPManager,
+            policyBindings: policyBindings,
+            instrumentation: instrumentation,
+            reusePolicy: reusePolicy,
+            reusableSession: reusableSession
+        )
+        self.outboundFactory = factory
+        let connector = factory.makeUpstreamConnector()
+        let sessionConnector = factory.makeSessionConnector()
+
+        // ---- 7.  Bootstrap inbound servers ------------------------------
+        do {
             let socksServer = Socks5Server(
                 group: elg,
-                upstreamConnector: connector
+                upstreamConnector: connector,
+                sessionConnector: sessionConnector
             )
             do {
                 self.socks5Channel = try await socksServer.start(
@@ -255,7 +291,10 @@ public final class SwiftletEngine: @unchecked Sendable {
                 .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
                 .childChannelInitializer { channel in
                     channel.pipeline.addHandler(
-                        HTTPInboundHandler(upstreamConnector: connector)
+                        HTTPInboundHandler(
+                            upstreamConnector: connector,
+                            sessionConnector: sessionConnector
+                        )
                     )
                 }
             do {
@@ -288,6 +327,8 @@ public final class SwiftletEngine: @unchecked Sendable {
     /// Releases any partially‑initialised resources after a failed
     /// `start()` so the engine can be re‑started cleanly.
     private func teardownOnFailure() async {
+        for group in policyGroups { await group.stopProbing() }
+        policyGroups = []
         if let ch = socks5Channel { try? await ch.close(mode: .all); socks5Channel = nil }
         if let ch = httpChannel { try? await ch.close(mode: .all); httpChannel = nil }
         if let elg = eventLoopGroup {
@@ -297,6 +338,8 @@ public final class SwiftletEngine: @unchecked Sendable {
         routingEngine = nil
         dnsRacingClient = nil
         connectionPool = nil
+        outboundFactory = nil
+        fakeIPManager = nil
         localSocksPort = 0
         localHttpPort = 0
     }
@@ -350,18 +393,29 @@ public final class SwiftletEngine: @unchecked Sendable {
     /// """
     /// try await engine.start(configurationRawText: config)
     /// ```
-    public func start(configurationRawText: String) async throws {
+    public func start(
+        configurationRawText: String,
+        localSocksPort: UInt16 = 1080,
+        localHttpPort: UInt16 = 8080
+    ) async throws {
         let result = UnifiedConfigurationParser.parse(configurationRawText)
 
         guard !result.nodes.isEmpty else {
             throw SwiftletEngineError.alreadyRunning  // no valid nodes
         }
 
+        // Unlike the earlier implementation this path now carries the
+        // declared node names, the materialised policy groups, the default
+        // group and every rule → group binding into the outbound pipeline.
         try await start(
             nodes: result.nodes,
             rules: result.rules,
-            localSocksPort: 1080,
-            localHttpPort: 8080
+            localSocksPort: localSocksPort,
+            localHttpPort: localHttpPort,
+            namedNodes: result.namedNodes,
+            defaultGroupName: result.defaultGroupName,
+            proxyGroups: result.makeProxyGroups(),
+            policyBindings: result.policyBindings
         )
     }
 
@@ -375,6 +429,10 @@ public final class SwiftletEngine: @unchecked Sendable {
             throw SwiftletEngineError.notRunning
         }
         state = .stopping
+
+        // ---- 0.  Cancel url-test probe loops before the event loop goes --
+        for group in policyGroups { await group.stopProbing() }
+        policyGroups = []
 
         // ---- 1.  Close inbound server channels --------------------------
         if let ch = socks5Channel {
@@ -411,6 +469,8 @@ public final class SwiftletEngine: @unchecked Sendable {
         self.routingEngine = nil
         self.dnsRacingClient = nil
         self.connectionPool = nil
+        self.outboundFactory = nil
+        self.fakeIPManager = nil
         self.nodes = []
         self.rules = []
         self.localSocksPort = 0

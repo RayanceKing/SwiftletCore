@@ -19,6 +19,17 @@ public enum ProxyConnectionError: Error, Sendable, CustomStringConvertible {
     case invalidCipher(String)
     case blocked(String)
     case unsupportedTransport(String)
+    /// The node needs a QUIC stack that this package does not ship.
+    case quicTransportUnavailable(String)
+    /// The node needs a real UDP datagram channel in the live connector.
+    case udpTransportNotWired(String)
+    /// A configured transport (ws / grpc / ...) has no live pipeline yet.
+    case transportNotSupported(node: String, transport: String)
+    /// The protocol's cipher layer exists but is not connected to a socket.
+    case cipherLayerNotWired(String)
+    /// WireGuard is an L3 packet tunnel and cannot serve a per-session TCP
+    /// SOCKS / HTTP CONNECT dial.
+    case wireGuardRequiresPacketTunnel(String)
 
     public var description: String {
         switch self {
@@ -30,6 +41,16 @@ public enum ProxyConnectionError: Error, Sendable, CustomStringConvertible {
             return "Routing policy blocked destination \(host)"
         case .unsupportedTransport(let label):
             return "Outbound node requires a transport-specific connector: \(label)"
+        case .quicTransportUnavailable(let label):
+            return "\(label) requires a QUIC transport; only frame codecs are available in this package"
+        case .udpTransportNotWired(let label):
+            return "\(label) requires a UDP datagram transport; no live UDP channel is wired for TCP sessions"
+        case .transportNotSupported(let node, let transport):
+            return "\(node) transport '\(transport)' has no live pipeline (TCP is supported)"
+        case .cipherLayerNotWired(let label):
+            return "\(label) cipher layer is not connected to the live pipeline"
+        case .wireGuardRequiresPacketTunnel(let label):
+            return "\(label) is an L3 packet tunnel; configure it on SwiftletTunnelProvider.wireGuardNode instead of a per-session TCP connector"
         }
     }
 }
@@ -41,9 +62,16 @@ public enum ProxyConnectionError: Error, Sendable, CustomStringConvertible {
 /// are not skipped.
 public final class ProxyConnectionFactory: @unchecked Sendable {
     private let node: ProxyNodeConfiguration?
+    /// Injectable QUIC transport.  Production uses `NetworkQUICTransport`
+    /// (Network.framework); tests can supply a deterministic in-process one.
+    private let quicTransport: (any QUICTransport)?
 
-    public init(node: ProxyNodeConfiguration? = nil) {
+    public init(
+        node: ProxyNodeConfiguration? = nil,
+        quicTransport: (any QUICTransport)? = nil
+    ) {
         self.node = node
+        self.quicTransport = quicTransport
     }
 
     public func connect(
@@ -55,8 +83,10 @@ public final class ProxyConnectionFactory: @unchecked Sendable {
         }
 
         switch node {
-        case .shadowsocks(let host, let port, let cipherName, let password, let obfsMode, _)
-            where obfsMode == nil:
+        case .shadowsocks(
+            let host, let port, let cipherName, let password,
+            let obfsMode, let obfsHost
+        ):
             guard let cipherType = ShadowsocksCipherType(rawValue: cipherName) else {
                 return eventLoop.makeFailedFuture(
                     ProxyConnectionError.invalidCipher(cipherName)
@@ -65,12 +95,36 @@ public final class ProxyConnectionFactory: @unchecked Sendable {
 
             let cipher = ShadowsocksCipher(type: cipherType, password: password)
             let address = encodeShadowsocksAddress(target)
+
+            // Simple-Obfs sits closest to the socket: it prepends the
+            // masquerade header to the first encrypted Shadowsocks write
+            // and strips the peer's dummy response before AEAD decoding.
+            let obfs: ObfsMode? = {
+                guard let mode = obfsMode?.lowercased() else { return nil }
+                let host = obfsHost ?? host
+                switch mode {
+                case "http":        return .http(host: host)
+                case "tls":         return .tls(host: host)
+                default:            return nil
+                }
+            }()
+
             let bootstrap = ClientBootstrap(group: eventLoop)
                 .connectTimeout(.seconds(10))
                 .channelInitializer { channel in
-                    channel.pipeline.addHandler(
-                        ShadowsocksOutboundHandler(cipher: cipher)
-                    )
+                    let base: EventLoopFuture<Void>
+                    if let obfs {
+                        base = channel.pipeline.addHandler(
+                            SimpleObfsHandler(mode: obfs)
+                        )
+                    } else {
+                        base = channel.eventLoop.makeSucceededVoidFuture()
+                    }
+                    return base.flatMap {
+                        channel.pipeline.addHandler(
+                            ShadowsocksOutboundHandler(cipher: cipher)
+                        )
+                    }
                 }
 
             return bootstrap.connect(host: host, port: Int(port)).flatMap { channel in
@@ -163,19 +217,115 @@ public final class ProxyConnectionFactory: @unchecked Sendable {
                 )
             )
 
-        case .hysteria2, .tuic, .wireguard:
-            return eventLoop.makeFailedFuture(
-                ProxyConnectionError.unsupportedTransport(node.label)
+        case .hysteria2(
+            let host, let port, let password, _, _, let sni, let insecure
+        ):
+            let transport = quicTransport ?? NetworkQUICTransport()
+            let endpoint = QUICEndpoint(
+                host: host,
+                port: port,
+                serverName: sni ?? host,
+                alpn: [QUICALPN.hysteria2],
+                isDatagram: true,
+                allowInsecure: insecure
             )
+            let handler = Hysteria2QUICStreamHandler(
+                password: password,
+                target: target
+            )
+            return QUICStreamBridge(transport: transport)
+                .connect(on: eventLoop, endpoint: endpoint) { channel in
+                    channel.pipeline.addHandler(handler)
+                }
+
+        case .tuic(
+            let host, let port, let uuidString, _, _, let sni,
+            let alpnRaw, let insecure
+        ):
+            guard let uuid = UUID(uuidString: uuidString) else {
+                return eventLoop.makeFailedFuture(
+                    ProxyConnectionError.unsupportedNode("TUIC UUID")
+                )
+            }
+            var alpn = alpnRaw?
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty } ?? []
+            if alpn.isEmpty { alpn = [QUICALPN.tuic] }
+
+            let transport = quicTransport ?? NetworkQUICTransport()
+            let endpoint = QUICEndpoint(
+                host: host,
+                port: port,
+                serverName: sni ?? host,
+                alpn: alpn,
+                isDatagram: false,
+                allowInsecure: insecure
+            )
+            let handler = TUICQUICStreamHandler(uuid: uuid, target: target)
+            return QUICStreamBridge(transport: transport)
+                .connect(on: eventLoop, endpoint: endpoint) { channel in
+                    channel.pipeline.addHandler(handler)
+                }
+
+        case .wireguard:
+            // WireGuard has been wired into SwiftletTunnelProvider at the raw
+            // IP-packet level (Type-1/Type-2 handshake + Type-4 transport).
+            // It cannot be dialled as a per-session TCP stream.
+            return eventLoop.makeFailedFuture(
+                ProxyConnectionError.wireGuardRequiresPacketTunnel(node.label)
+            )
+
+        case .shadowsocksr(
+            let host, let port, let cipherName, let password,
+            let protocolMode, let protocolParam, let obfsMode, let obfsParam
+        ):
+            // The full SSR chain is now wired: the stream cipher layer sits
+            // closest to the relay, then the protocol plugin, then obfs at
+            // the socket boundary.  Writes therefore flow
+            // encrypt -> protocol header -> obfs -> socket.
+            let address = encodeShadowsocksAddress(target)
+            let bootstrap = ClientBootstrap(group: eventLoop)
+                .connectTimeout(.seconds(10))
+                .channelInitializer { channel in
+                    let result: EventLoopFuture<Void>
+                    do {
+                        let cipher = try SSRStreamCipherHandler(
+                            cipher: cipherName, password: password
+                        )
+                        result = channel.pipeline
+                            .addHandler(SSRObfsPluginHandler(
+                                obfsMode: obfsMode, obfsParam: obfsParam
+                            ))
+                            .flatMap {
+                                channel.pipeline.addHandler(
+                                    SSRProtocolPluginHandler(
+                                        protocolMode: protocolMode,
+                                        protocolParam: protocolParam,
+                                        password: password
+                                    )
+                                )
+                            }
+                            .flatMap {
+                                channel.pipeline.addHandler(cipher)
+                            }
+                    } catch {
+                        result = channel.eventLoop.makeFailedFuture(error)
+                    }
+                    return result
+                }
+
+            return bootstrap.connect(host: host, port: Int(port)).flatMap { channel in
+                var buffer = channel.allocator.buffer(capacity: address.count)
+                buffer.writeBytes(address)
+                return channel.writeAndFlush(buffer).map { channel }
+            }
 
         case .trojan, .vmess, .vless:
             return eventLoop.makeFailedFuture(
-                ProxyConnectionError.unsupportedTransport(node.label)
-            )
-
-        default:
-            return eventLoop.makeFailedFuture(
-                ProxyConnectionError.unsupportedNode(node.label)
+                ProxyConnectionError.transportNotSupported(
+                    node: node.label, transport: "non-TCP"
+                )
             )
         }
     }

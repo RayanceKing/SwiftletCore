@@ -31,6 +31,10 @@ public enum Socks5PipelineName {
     public static let encoder = "socks5-encoder"
     public static let handler = "socks5-handler"
     public static let relay   = "socks5-relay"
+    /// BIND listener child handler that resolves the accept gate on
+    /// `channelActive`.  It lives on the accepted peer channel, not on the
+    /// SOCKS5 control channel.
+    public static let bindAccept = "socks5-bind-accept"
 }
 
 // MARK: - Authentication

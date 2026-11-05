@@ -157,14 +157,11 @@ public final class TUN2SocksBridge: @unchecked Sendable {
             destinationPort: tcpHeader.destinationPort
         )
 
-        // ---- Diagnostic hook: track new TUN session ---------------------
-        Task {
-            await SessionDiagnosticsTracker.shared.trackNewSession(
-                inbound: .tun,
-                client: "\(key.sourceIP):\(key.sourcePort)",
-                target: "\(key.destinationIP):\(key.destinationPort)"
-            )
-        }
+        // Session diagnostics are no longer emitted here.  A SYN used to
+        // create an orphan snapshot with a random UUID that was never
+        // closed; the real TUN session is now registered by
+        // `OutboundPipelineFactory.connect(on:target:session:)` with a
+        // stable ID, route outcome, byte counters and teardown.
 
         // ---- Dispatch based on flags and state ---------------------------
         return try processSegment(

@@ -74,10 +74,17 @@ public final class ShadowsocksOutboundHandler: ChannelDuplexHandler,
     // MARK: - Channel Lifecycle
 
     public func channelActive(context: ChannelHandlerContext) {
-        // Generate a fresh session and stage the salt for the first write.
-        let (salt, sess) = cipher.newSession()
-        self.session = sess
-        self.pendingSalt = salt
+        // Establish the session + salt lazily, but only if the first write
+        // has not already done so.  The address header is written from the
+        // connect-completion closure and can execute *before* `channelActive`
+        // fires; if we unconditionally re-initialise here we would mint a
+        // second salt/session and desynchronise the server (its AEAD tags for
+        // the second stream chunk would then fail to verify).
+        if session == nil {
+            let (salt, sess) = cipher.newSession()
+            self.session = sess
+            self.pendingSalt = salt
+        }
         context.fireChannelActive()
     }
 

@@ -127,12 +127,46 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// Scheduled on `eventLoop`; nil until the ingestion loop starts.
     private var evictionTask: Scheduled<Void>?
 
-    // MARK: - Routing (optional — set before startTunnel)
+    // MARK: - Outbound Configuration (set before startTunnel)
 
     /// An optional routing engine that can be configured before the tunnel
     /// starts.  When set, outbound connections are evaluated against
     /// routing rules before dialling.
     public var routingEngine: RoutingEngine?
+
+    /// Ordered fallback proxy nodes.  With no nodes the tunnel dials
+    /// directly (useful for local testing only).
+    public var nodes: [ProxyNodeConfiguration] = []
+
+    /// Name → node registry used by policy groups.
+    public var namedNodes: [String: ProxyNodeConfiguration] = [:]
+
+    /// Policy group consulted for `.proxy` routing decisions.
+    public var defaultGroupName: String?
+
+    /// Rule → policy bindings, applied synchronously by the outbound
+    /// factory (no actor hop is possible from `startTunnel`).
+    public var policyBindings: [RoutingPolicyBinding] = []
+
+    /// Optional Fake-IP pool for restoring domains on outbound dials.
+    public var fakeIPManager: FakeIPPoolManager?
+
+    /// The unified outbound pipeline.  Created once in `startTunnel`.
+    private var outboundFactory: OutboundPipelineFactory?
+
+    /// Main-path diagnostics.  Its `PacketCaptureTap` receives every raw L3
+    /// packet crossing `packetFlow`; its tracker / pool are shared with the
+    /// unified outbound factory below.
+    public var instrumentation: SessionInstrumentation = .shared
+
+    /// Real UDP datagram egress for `TUN2UdpBridge` sessions.
+    private var udpTransport: DatagramUDPTransport?
+
+    /// Optional WireGuard node.  When present (and its handshake succeeds),
+    /// raw TUN IP packets bypass the TUN2Socks / TUN2Udp bridges and are
+    /// encapsulated as WireGuard Type-4 datagrams instead.
+    public var wireGuardNode: ProxyNodeConfiguration?
+    private var wireGuardTransport: WireGuardUDPTransport?
 
     // MARK: - startTunnel
 
@@ -147,9 +181,50 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         options: [String: NSObject]? = nil,
         completionHandler: @escaping (Error?) -> Void
     ) {
+        // ---- 0. Build the unified outbound pipeline ---------------------
+        // This is the same factory used by SwiftletEngine's SOCKS5 / HTTP
+        // listeners.  It applies the routing policy, resolves the proxy
+        // group and installs the protocol handler chain.  Previously this
+        // path opened a raw TCP socket with no proxy handlers at all.
+        self.outboundFactory = OutboundPipelineFactory(
+            nodes: nodes,
+            namedNodes: namedNodes,
+            routingEngine: routingEngine,
+            defaultGroupName: defaultGroupName,
+            fakeIPManager: fakeIPManager,
+            policyBindings: policyBindings,
+            instrumentation: instrumentation
+        )
+
         // ---- 1. Create the memory‑tight event‑loop group ----------------
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         self.eventLoopGroup = group
+        self.udpTransport = DatagramUDPTransport(group: group)
+
+        // WireGuard is an L3 tunnel: it must see whole IP packets, so it is
+        // started here (before the L4 bridges) and consumes `processPacketBatch`
+        // directly.  Plain UDP relay stays alive as a fallback until the
+        // Type-1/Type-2 handshake succeeds.
+        if let wgNode = wireGuardNode,
+           case .wireguard = wgNode,
+           let wg = try? WireGuardUDPTransport(group: group, node: wgNode) {
+            self.wireGuardTransport = wg
+            let flow = packetFlow
+            let capture = instrumentation.capture
+            wg.start { packet in
+                guard let first = packet.first else { return }
+                let family: Int32 = (first >> 4) == 6 ? AF_INET6 : AF_INET
+                // Egress raw IP packets returned by WireGuard's Type-4
+                // transport data are real TUN packets — feed the PCAP tap.
+                capture.capture(packet)
+                flow.writePackets(
+                    [packet], withProtocols: [NSNumber(value: family)]
+                )
+            }.whenFailure { _ in
+                // Handshake failed — `isReady` stays false, so packet flow
+                // keeps using the plain TUN2Socks / TUN2Udp relays.
+            }
+        }
 
         // ---- 2. Build VIF dual‑stack configuration ----------------------
         let settings = VifConfigurator.build()
@@ -229,6 +304,16 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         packets: [Data],
         protocols: [NSNumber]
     ) {
+        // Ingress tap: these are the exact raw L3 datagrams delivered by
+        // `NEPacketTunnelFlow.readPackets` (libpcap linktype RAW / 101).
+        instrumentation.capture.capture(packets)
+
+        // WireGuard encapsulates entire IP packets, not L4 payloads.
+        if let wg = wireGuardTransport, wg.isReady {
+            for packet in packets { wg.sendPacket(packet) }
+            return
+        }
+
         var replyPackets: [Data] = []
 
         for (index, data) in packets.enumerated() {
@@ -257,6 +342,8 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let replyProtocols = replyPackets.map { _ in
                 NSNumber(value: AF_INET)
             }
+            // Egress tap: locally generated TCP replies (SYN-ACK, etc.).
+            instrumentation.capture.capture(replyPackets)
             packetFlow.writePackets(replyPackets, withProtocols: replyProtocols)
         }
     }
@@ -357,36 +444,27 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let destHost = session.destinationIP.description
         let destPort = Int(session.destinationPort)
 
-        // ---- Apply routing (optional) -----------------------------------
-        // When a RoutingEngine is configured, the destination IP can be
-        // evaluated against radix‑tree rules before dialling.  Blocked
-        // destinations receive an ICMP unreachable instead of a connection.
-        if let engine = routingEngine {
-            let destUInt32 = ipv4AsUInt32(session.destinationIP)
-            _ = engine  // reserved for future non‑isolated route check
-            _ = destUInt32
-        }
+        // ---- Establish outbound connection through the unified pipeline --
+        // Routing (DIRECT / PROXY / BLOCK), policy-group resolution and the
+        // proxy protocol handlers are all applied inside the factory.  A
+        // blocked destination fails the future and is handled below.
+        guard let factory = outboundFactory, eventLoopGroup != nil else { return }
 
-        // ---- Establish outbound TCP connection --------------------------
-        guard let group = eventLoopGroup else { return }
-
-        let bootstrap = ClientBootstrap(group: group)
-            .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-            .channelOption(ChannelOptions.autoRead, value: true)
-            .channelInitializer { [weak self] channel in
-                // Register the outbound channel for this session.
-                self?.eventLoop.execute { [weak self] in
-                    self?.outboundChannels[session] = channel
-                }
-                // No additional handlers — raw TCP relay; proxy protocol
-                // handlers (Shadowsocks, Trojan, etc.) would be inserted
-                // here by a higher‑level outbound pipeline factory.
-                return channel.eventLoop.makeSucceededVoidFuture()
-            }
-
-        // We intentionally fire‑and‑forget the connection — the payload
-        // is buffered and written once the connect succeeds.
-        let connectFuture = bootstrap.connect(host: destHost, port: destPort)
+        let target = ProxyTarget(host: destHost, port: UInt16(destPort))
+        // A TUN TCP session has no socket `remoteAddress`, but the virtual
+        // 4‑tuple is the real client identity — use it instead of a
+        // placeholder so diagnostics can attribute route / traffic / pool
+        // hits to this session.
+        let sessionContext = SessionContext(
+            inbound: .tun,
+            clientAddress: "\(session.sourceIP):\(session.sourcePort)",
+            target: "\(destHost):\(destPort)"
+        )
+        // Fire‑and‑forget: the payload is buffered and written once the
+        // upstream channel becomes active.
+        let connectFuture = factory.connect(
+            on: eventLoop, target: target, session: sessionContext
+        )
         connectFuture.whenComplete { [weak self] result in
             guard let self = self else { return }
             switch result {
@@ -477,6 +555,7 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         ) else { return }
 
         // Write to TUN.
+        instrumentation.capture.capture(ipPacket)
         packetFlow.writePackets([ipPacket], withProtocols: [NSNumber(value: AF_INET)])
     }
 
@@ -514,33 +593,55 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         outboundChannels.removeValue(forKey: sessionKey)
         tcpBridge.registry.remove(sessionKey)
 
+        instrumentation.capture.capture(ipPacket)
         packetFlow.writePackets([ipPacket], withProtocols: [NSNumber(value: AF_INET)])
     }
 
     // MARK: - UDP Outbound Forwarding
 
-    /// Forwards a UDP payload to the outbound proxy pipeline.  Currently
-    /// writes a simple echo/direct reply for local testing; production
-    /// deployments would route through a `UdpAssociationManager`.
+    /// Forwards a UDP payload through the real `DatagramUDPTransport`
+    /// socket and injects every reply datagram back into the TUN interface.
+    /// BLOCK decisions are honoured before a socket is allocated.
     private func handleUDPForward(
         eim: UdpEIMEndpoint,
         session: UdpBridgeSessionKey,
         payload: Data,
         isNewMapping: Bool
     ) {
-        // In a full deployment, this would forward through the outbound
-        // proxy's UDP association (e.g., WireGuard, Hysteria2, or a
-        // SOCKS5 UDP relay).  For now, we simply acknowledge receipt.
-        //
-        // A production implementation would:
-        //   1. Look up the routing decision for the destination.
-        //   2. Select the appropriate outbound UDP transport.
-        //   3. Relay the payload and register a reply callback.
-        //
-        // The session is already registered in `udpBridge.registry` by
-        // `TUN2UdpBridge.processInbound`, so reply packets can use
-        // `udpBridge.buildReply(for:payload:)` to construct the return
-        // IPv4/UDP packet when response data arrives.
+        _ = eim
+        _ = isNewMapping
+        guard let transport = udpTransport else { return }
+
+        let target = ProxyTarget(
+            host: session.destinationIP.description,
+            port: session.destinationPort
+        )
+        let factory = outboundFactory
+
+        // Build the reply handler *outside* the Task.  A nested `[weak self]`
+        // closure would make the enclosing Task implicitly capture the
+        // provider strongly for the whole duration of the routing lookup.
+        let onReply: @Sendable (Data) -> Void = { [weak self] reply in
+            guard let self else { return }
+            self.writeUDPReplyToTUN(session: session, payload: reply)
+        }
+
+        Task {
+            // Honour BLOCK rules before allocating a socket.  DIRECT and
+            // PROXY both use the datagram relay for now: proxying UDP
+            // requires a QUIC / WireGuard transport, which is explicitly
+            // out of scope for this package (see README).
+            if let selection = await factory?.select(for: target),
+               case .blocked = selection {
+                return
+            }
+            // `forward` hops onto the transport's event loop internally.
+            transport.forward(
+                session: session,
+                payload: payload,
+                onReply: onReply
+            )
+        }
     }
 
     /// Writes a UDP reply packet back to the TUN interface.
@@ -550,6 +651,7 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         payload: Data
     ) {
         let replyPacket = udpBridge.buildReply(for: session, payload: payload)
+        instrumentation.capture.capture(replyPacket)
         packetFlow.writePackets(
             [replyPacket],
             withProtocols: [NSNumber(value: AF_INET)]
@@ -608,7 +710,12 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // ---- 4. Drain the TCP session registry --------------------------
         tcpBridge.registry.removeAll()
 
-        // ---- 5. Drain the UDP session registry --------------------------
+        // ---- 5. Close UDP egress and drain registries -------------------
+        udpTransport?.closeAll()
+        udpTransport = nil
+        wireGuardTransport?.stop()
+        wireGuardTransport = nil
+        outboundFactory = nil
         udpBridge.registry.removeAll()
 
         // ---- 6. Shut down the event‑loop group --------------------------

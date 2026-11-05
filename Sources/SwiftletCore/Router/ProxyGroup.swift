@@ -31,6 +31,16 @@
 
 import Foundation
 
+// MARK: - Node Probe
+
+/// Measures the round-trip time (milliseconds) of a candidate node for a
+/// given test URL.  Return `Int.max` when the node is unreachable.
+///
+/// A probe is injected by the engine so the group never has to know how a
+/// node is dialled.  Without an injected probe every candidate is reported
+/// as unreachable — there is deliberately no synthetic latency.
+public typealias ProxyNodeProbe = @Sendable (String, URL) async -> Int
+
 // MARK: - Proxy Group Type
 
 /// The policy strategy for a dynamic proxy group.
@@ -101,6 +111,15 @@ public actor ProxyGroup: Identifiable, Sendable {
     /// The background probing task (for url‑test groups only).
     private var probeTask: Task<Void, Never>?
 
+    /// Injected real latency probe.  `nil` means "no measurement is
+    /// possible", in which case every candidate is marked unreachable.
+    private var probe: ProxyNodeProbe?
+
+    /// Installs the latency probe used by url-test groups.
+    public func setProbe(_ probe: ProxyNodeProbe?) {
+        self.probe = probe
+    }
+
     /// Whether the probe loop is currently active.
     public private(set) var isProbing: Bool = false
 
@@ -148,7 +167,7 @@ public actor ProxyGroup: Identifiable, Sendable {
     /// Starts the background latency‑probing loop.
     /// Only meaningful for `.urlTest` groups.
     public func startProbing() {
-        guard case .urlTest(let url, let interval, let tolerance) = type else {
+        guard case .urlTest(_, let interval, _) = type else {
             return
         }
         guard !isProbing else { return }
@@ -157,14 +176,22 @@ public actor ProxyGroup: Identifiable, Sendable {
         probeTask = Task { [weak self] in
             guard let self = self else { return }
             // Initial probe.
-            await self.probeAll(url: url, tolerance: tolerance)
+            await self.probeNow()
             // Recurring loop.
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 if Task.isCancelled { break }
-                await self.probeAll(url: url, tolerance: tolerance)
+                await self.probeNow()
             }
         }
+    }
+
+    /// Runs one deterministic probe pass immediately without waiting for
+    /// the periodic loop.  Useful on startup and for callers that need a
+    /// fresh latency snapshot (and for tests).
+    public func probeNow() async {
+        guard case .urlTest(let url, _, let tolerance) = type else { return }
+        await probeAll(url: url, tolerance: tolerance)
     }
 
     /// Stops the background probing loop.
@@ -174,23 +201,36 @@ public actor ProxyGroup: Identifiable, Sendable {
         isProbing = false
     }
 
-    /// Probes all candidate options concurrently and selects the fastest.
-    private func probeAll(url: URL, tolerance: Int) {
+    /// Probes all candidates concurrently through the injected probe and
+    /// selects the fastest reachable one.
+    private func probeAll(url: URL, tolerance: Int) async {
         let candidates = options
         guard !candidates.isEmpty else { return }
+        let injectedProbe = probe
 
-        var results: [(String, Int)] = []
+        // Each candidate is measured independently; an unreachable node
+        // contributes Int.max and is ignored during selection.
+        let results = await withTaskGroup(
+            of: (String, Int).self,
+            returning: [(String, Int)].self
+        ) { taskGroup in
+            for candidate in candidates {
+                taskGroup.addTask {
+                    let rtt = await injectedProbe?(candidate, url) ?? Int.max
+                    return (candidate, rtt)
+                }
+            }
+            var collected: [(String, Int)] = []
+            for await result in taskGroup {
+                collected.append(result)
+            }
+            return collected
+        }
 
-        // Each probe is a mock HTTP HEAD request — in production this
-        // delegates to OutboundDialer.  Here we record a placeholder
-        // latency so the group model is testable end‑to‑end.
-        for candidate in candidates {
-            let rtt = probeCandidate(candidate, url: url)
-            results.append((candidate, rtt))
+        for (candidate, rtt) in results {
             latencyCache[candidate] = rtt
         }
 
-        // Find the fastest reachable candidate.
         guard let fastest = results
             .filter({ $0.1 < Int.max })
             .min(by: { $0.1 < $1.1 })
@@ -201,20 +241,6 @@ public actor ProxyGroup: Identifiable, Sendable {
         if fastest.1 < currentLatency - tolerance {
             selectedOption = fastest.0
         }
-    }
-
-    /// Probes a single candidate.  Returns the simulated RTT in
-    /// milliseconds, or `Int.max` if unreachable.
-    ///
-    /// In a production build this would use `URLSession` or a raw
-    /// `ClientBootstrap` to issue an HTTP HEAD to `url`.
-    private func probeCandidate(_ candidate: String, url: URL) -> Int {
-        // Placeholder: simulate a reasonable RTT range (10–300ms).
-        // Production: real HTTP HEAD via OutboundDialer → proxy node.
-        _ = candidate
-        _ = url
-        let simulatedRTT = Int.random(in: 10 ... 300)
-        return simulatedRTT
     }
 }
 

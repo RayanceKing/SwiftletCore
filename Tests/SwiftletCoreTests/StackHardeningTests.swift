@@ -334,7 +334,7 @@ struct TCPSessionTimeoutEvictionTests {
         let gapSeq = s.clientNextSeq + 50
         s.bufferOutOfOrder(seq: gapSeq, data: Data([0xFF]))
         #expect(s.firstMissingSeq == gapSeq)
-        s.evictStaleSegments(olderThan: -1.0)
+        _ = s.evictStaleSegments(olderThan: -1.0)
         #expect(s.firstMissingSeq == nil)
     }
 

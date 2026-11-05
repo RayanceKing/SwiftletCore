@@ -105,9 +105,28 @@ public actor RoutingEngine {
     /// The global registry of dynamic proxy groups, keyed by name.
     public var proxyGroups: [String: ProxyGroup] = [:]
 
+    /// Rule-level policy bindings, in declaration order.  A `.proxy`
+    /// decision consults these to pick the group (or bare node) that the
+    /// matching rule named, falling back to the engine-wide default.
+    public private(set) var policyBindings: [RoutingPolicyBinding] = []
+
     /// Registers a proxy group into the engine.
     public func registerGroup(_ group: ProxyGroup) {
         proxyGroups[group.name] = group
+    }
+
+    /// Appends a rule → policy-group binding.
+    public func registerPolicy(_ binding: RoutingPolicyBinding) {
+        policyBindings.append(binding)
+    }
+
+    /// Returns the policy group (or bare node name) selected for a domain.
+    ///
+    /// Resolution order mirrors the rule table: longest matching domain
+    /// suffix first (ties keep declaration order), then the first matching
+    /// keyword, then `.final`.  Returns `nil` when no binding applies.
+    public func policyGroup(forDomain domain: String?) -> String? {
+        policyBindings.matchingPolicy(forDomain: domain)
     }
 
     /// Resolves a group name through any nesting to a leaf node name.
@@ -141,14 +160,10 @@ public actor RoutingEngine {
             throw RoutingEngineError.optionNotFound(optionName, in: groupName)
         }
 
-        // Diagnostic hook: script‑driven route mutation.
-        Task {
-            await SessionDiagnosticsTracker.shared.trackNewSession(
-                inbound: .custom("group-mutation"),
-                client: "System",
-                target: "group:\(groupName) → \(optionName)"
-            )
-        }
+        // Route mutations are configuration changes, not proxy sessions.
+        // Emitting an unclosed `custom("group-mutation")` snapshot here used
+        // to pollute the diagnostics ring buffer; real sessions are tracked
+        // by the unified outbound factory instead.
     }
 
     /// Returns the currently selected option for a registered group.
@@ -236,6 +251,7 @@ public actor RoutingEngine {
         keywordMatcher.removeAll()
         generalRules.removeAll()
         proxyGroups.removeAll()
+        policyBindings.removeAll()
     }
 
     // MARK: - Contextual Routing (primary entry point)

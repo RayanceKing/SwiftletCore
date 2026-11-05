@@ -67,21 +67,20 @@ public final class Socks5Encoder: MessageToByteEncoder, RemovableChannelHandler,
 
     /// Encodes a variable‑length request reply.
     ///
-    /// BND.ADDR is always emitted as the IPv4 address `0.0.0.0` with port `0`
-    /// (the most common convention for CONNECT‑only proxies).  Clients
-    /// rarely inspect these fields for TCP forwarding.
+    /// `BND.ADDR` / `BND.PORT` are taken from the response so BIND and
+    /// UDP ASSOCIATE can advertise the address/port the server actually
+    /// bound. IPv4, IPv6 and domain-name hosts are emitted with the matching
+    /// ATYP. The default `0.0.0.0:0` still encodes to the same 10-byte
+    /// IPv4 reply used by CONNECT.
     private func encodeResponse(
         _ response: Socks5Response,
         out: inout ByteBuffer
     ) {
-        out.writeInteger(Socks5Constants.version, as: UInt8.self)
-        out.writeInteger(response.reply.rawValue, as: UInt8.self)
-        out.writeInteger(Socks5Constants.reserved, as: UInt8.self)
-
-        // Always emit an IPv4 zero‑address — the client ignores this for
-        // CONNECT, and it keeps the encoder fast and branch‑free.
-        out.writeInteger(Socks5AddressType.ipv4.rawValue, as: UInt8.self)
-        out.writeBytes([0x00, 0x00, 0x00, 0x00])   // 0.0.0.0
-        out.writeInteger(UInt16(0), as: UInt16.self) // port 0
+        Socks5AddressEncoder.encodeResponse(
+            reply: response.reply,
+            bindHost: response.bindHost,
+            bindPort: response.bindPort,
+            into: &out
+        )
     }
 }

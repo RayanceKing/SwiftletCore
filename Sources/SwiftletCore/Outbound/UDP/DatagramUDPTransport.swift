@@ -107,7 +107,7 @@ public final class DatagramUDPTransport: @unchecked Sendable {
                 return
             }
 
-            let host = session.destinationIP.description
+            let host = session.destinationAddress.description
             let port = Int(session.destinationPort)
             guard let address = try? SocketAddress(ipAddress: host, port: port) else {
                 return

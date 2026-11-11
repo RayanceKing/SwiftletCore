@@ -1,42 +1,45 @@
-//===----------------------------------------------------------------------===//
-//
-//  TCPSession.swift
-//  SwiftletCore — User‑Space TCP Session Tracker
-//
-//  Maintains the virtual TCP connection state for every 4‑tuple passing
-//  through the TUN2Socks bridge.  Each session tracks sequence numbers,
-//  connection state, reactive sliding‑window backpressure (including
-//  zero‑window squeeze), and a timeout‑controlled out‑of‑order segment
-//  reassembly queue with forced evacuation.
-//
-//===----------------------------------------------------------------------===//
-
 import Foundation
 
-// MARK: - Session Key (4‑Tuple)
-
 public struct TCPSessionKey: Sendable, Hashable, CustomStringConvertible {
-    public let sourceIP: IPv4Address
+    public let sourceAddress: IPAddress
     public let sourcePort: UInt16
-    public let destinationIP: IPv4Address
+    public let destinationAddress: IPAddress
     public let destinationPort: UInt16
+
+    public var sourceIP: IPv4Address? { sourceAddress.ipv4Address }
+    public var destinationIP: IPv4Address? { destinationAddress.ipv4Address }
+    public var sourceIPv6: IPv6Address? { sourceAddress.ipv6Address }
+    public var destinationIPv6: IPv6Address? { destinationAddress.ipv6Address }
 
     public init(sourceIP: IPv4Address, sourcePort: UInt16,
                 destinationIP: IPv4Address, destinationPort: UInt16) {
-        self.sourceIP = sourceIP; self.sourcePort = sourcePort
-        self.destinationIP = destinationIP; self.destinationPort = destinationPort
+        self.init(sourceAddress: .ipv4(sourceIP), sourcePort: sourcePort,
+                  destinationAddress: .ipv4(destinationIP), destinationPort: destinationPort)
+    }
+
+    public init(sourceIPv6: IPv6Address, sourcePort: UInt16,
+                destinationIPv6: IPv6Address, destinationPort: UInt16) {
+        self.init(sourceAddress: .ipv6(sourceIPv6), sourcePort: sourcePort,
+                  destinationAddress: .ipv6(destinationIPv6), destinationPort: destinationPort)
+    }
+
+    public init(sourceAddress: IPAddress, sourcePort: UInt16,
+                destinationAddress: IPAddress, destinationPort: UInt16) {
+        self.sourceAddress = sourceAddress
+        self.sourcePort = sourcePort
+        self.destinationAddress = destinationAddress
+        self.destinationPort = destinationPort
     }
 
     public var reversed: TCPSessionKey {
-        TCPSessionKey(sourceIP: destinationIP, sourcePort: destinationPort,
-                       destinationIP: sourceIP, destinationPort: sourcePort)
+        TCPSessionKey(sourceAddress: destinationAddress, sourcePort: destinationPort,
+                      destinationAddress: sourceAddress, destinationPort: sourcePort)
     }
+
     public var description: String {
-        "\(sourceIP):\(sourcePort) → \(destinationIP):\(destinationPort)"
+        "\(sourceAddress):\(sourcePort) → \(destinationAddress):\(destinationPort)"
     }
 }
-
-// MARK: - Session State
 
 public enum TCPSessionState: Sendable, Equatable, CustomStringConvertible {
     case synReceived

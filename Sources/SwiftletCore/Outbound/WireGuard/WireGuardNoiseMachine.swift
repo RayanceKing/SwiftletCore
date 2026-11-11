@@ -1,76 +1,31 @@
-//===----------------------------------------------------------------------===//
-//
-//  WireGuardNoiseMachine.swift
-//  SwiftletCore — WireGuard Noise_IKpsk2_25519 Handshake Engine
-//
-//  Implements the core ECDH key agreement and HKDF‑based chaining
-//  key derivation for the WireGuard protocol, using Apple's native
-//  `CryptoKit` for hardware‑accelerated Curve25519 and ChaCha20‑Poly1305.
-//
-//  The Noise_IKpsk2 handshake (Initiator‑Keyed, Pre‑Shared Symmetric Key)
-//  produces:
-//  1. An ephemeral Curve25519 key pair
-//  2. Chain‑key → symmetric session keys
-//  3. AEAD‑encrypted static public key + timestamp for the Initiation msg
-//
-//  All mutable handshake state is isolated behind the `actor` boundary.
-//
-//===----------------------------------------------------------------------===//
-
 import Foundation
 import CryptoKit
 
-// MARK: - Noise Machine
-
-/// An `actor` that manages a single WireGuard Noise_IKpsk2 handshake session.
-///
-/// Call `generateInitiation` to produce the components for a Type 1 message,
-/// then use the derived `sendKey` / `receiveKey` for subsequent transport
-/// data encryption.
+/// Implements the initiator side of WireGuard's Noise_IKpsk2 handshake.
 public actor WireGuardNoiseMachine {
+    public struct SessionKeys: Sendable {
+        public let sendKey: SymmetricKey
+        public let receiveKey: SymmetricKey
+        public let peerSenderIndex: UInt32
+    }
 
-    // MARK: - Key Material
+    private static let protocolName = Data(
+        "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".utf8
+    )
+    private static let tai64EpochOffset: UInt64 = 0x4000_0000_0000_000A
 
-    /// The local static private key (persistent identity).
     private let staticPrivate: Curve25519.KeyAgreement.PrivateKey
-
-    /// The remote peer's static public key.
     private let peerStaticPublic: Curve25519.KeyAgreement.PublicKey
-
-    /// Ephemeral key pair generated fresh for each handshake.
+    private let presharedKey: Data
     private var ephemeralPrivate: Curve25519.KeyAgreement.PrivateKey?
+    private var handshakeHash = Data()
+    private var chainingKey = Data()
 
-    /// The pre‑shared symmetric key (PSK) — optional.
-    private let presharedKey: SymmetricKey?
-
-    // MARK: - Derived Session Keys
-
-    /// Symmetric key for encrypting outbound transport data.
     public private(set) var sendKey: SymmetricKey?
-
-    /// Symmetric key for decrypting inbound transport data.
     public private(set) var receiveKey: SymmetricKey?
-
-    // MARK: - Handshake State
-
-    /// The handshake initiator's sender index.
     public private(set) var senderIndex: UInt32 = 0
+    public private(set) var peerSenderIndex: UInt32?
 
-    /// The handshake hash (chaining value) accumulated through the
-    /// Noise protocol transcript.
-    private var handshakeHash: Data = Data()
-
-    /// Chaining key used for HKDF derivation.
-    private var chainingKey: Data = Data()
-
-    // MARK: - Initialisation
-
-    /// Creates a new noise machine for the initiator role.
-    ///
-    /// - Parameters:
-    ///   - staticPrivate: The local persistent private key.
-    ///   - peerStaticPublic: The remote peer's static public key.
-    ///   - presharedKey: Optional pre‑shared symmetric key.
     public init(
         staticPrivate: Curve25519.KeyAgreement.PrivateKey,
         peerStaticPublic: Curve25519.KeyAgreement.PublicKey,
@@ -78,167 +33,254 @@ public actor WireGuardNoiseMachine {
     ) {
         self.staticPrivate = staticPrivate
         self.peerStaticPublic = peerStaticPublic
-        self.presharedKey = presharedKey
+        self.presharedKey = presharedKey.map { key in
+            key.withUnsafeBytes { Data($0) }
+        } ?? Data(repeating: 0, count: 32)
     }
 
-    // MARK: - Handshake Initiation
-
-    /// Generates an ephemeral key pair and returns the components needed
-    /// to assemble a Handshake Initiation message (Type 1).
-    ///
-    /// The caller must still compute MAC1 / MAC2 externally, or use
-    /// the pre‑filled zero MACs provided here.
-    ///
-    /// - Returns: A tuple of `(senderIndex, ephemeralPubKey,
-    ///   encryptedStatic, encryptedTimestamp)`.
     public func generateInitiationComponents() throws -> (
         senderIndex: UInt32,
         ephemeralPubKey: Data,
         encryptedStatic: Data,
         encryptedTimestamp: Data
     ) {
-        // 1. Generate ephemeral key pair.
-        let ephemeral = Curve25519.KeyAgreement.PrivateKey()
-        self.ephemeralPrivate = ephemeral
-        self.senderIndex = UInt32.random(in: 1 ... UInt32.max)
+        try beginHandshake()
+        guard let ephemeralPrivate else {
+            throw WireGuardNoiseError.invalidState
+        }
 
-        let ephemeralPubKey = ephemeral.publicKey.rawRepresentation
-
-        // 2. Perform DH(ephemeral, peerStatic) → first shared secret.
-        let dh1 = try ephemeral.sharedSecretFromKeyAgreement(
+        let encryptedStatic = try encryptAndHash(
+            Data(staticPrivate.publicKey.rawRepresentation),
+            key: currentCipherKey,
+            nonceCounter: 0
+        )
+        let sharedStatic = try staticPrivate.sharedSecretFromKeyAgreement(
             with: peerStaticPublic
         )
+        currentCipherKey = try mixKey(sharedStatic)
 
-        // 3. Initialise the Noise chaining key with the protocol label
-        //    and the DH result.
-        let protocolLabel = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
-            .data(using: .utf8)!
-
-        // ChainingKey = HKDF(salt=protocolLabel, ikm=dh1)
-        let ckMaterial = deriveKey(
-            salt: protocolLabel,
-            ikm: dh1,
-            outputLength: 32
+        let encryptedTimestamp = try encryptAndHash(
+            Self.tai64nNow(), key: currentCipherKey, nonceCounter: 0
         )
-        self.chainingKey = ckMaterial
-
-        // HandshakeHash = HASH(protocolLabel)
-        self.handshakeHash = Data(SHA256.hash(data: protocolLabel))
-
-        // 4. Encrypt the static public key.
-        //    Derive a temporary key from the chaining key.
-        let tempKey = deriveKey(
-            salt: chainingKey,
-            ikm: SymmetricKey(data: Data()),
-            outputLength: 32
-        )
-
-        let staticPubKey = staticPrivate.publicKey.rawRepresentation
-        let sealedStatic = try ChaChaPoly.seal(
-            staticPubKey,
-            using: SymmetricKey(data: tempKey)
-        )
-        let encryptedStatic = sealedStatic.ciphertext + sealedStatic.tag
-
-        // 5. Encrypt the timestamp (TAI64N – 12 zero bytes for test).
-        let timestamp = Data(repeating: 0, count: 12)
-        let sealedTS = try ChaChaPoly.seal(
-            timestamp,
-            using: SymmetricKey(data: tempKey)
-        )
-        let encryptedTimestamp = sealedTS.ciphertext + sealedTS.tag
-
-        // 6. Derive symmetric session keys from the chaining key.
-        //    (In real WireGuard, this is more complex; here we
-        //    derive simple send/receive keys for testing.)
-        let sendMaterial = deriveKey(
-            salt: chainingKey,
-            ikm: SymmetricKey(data: "send".data(using: .utf8)!),
-            outputLength: 32
-        )
-        let recvMaterial = deriveKey(
-            salt: chainingKey,
-            ikm: SymmetricKey(data: "recv".data(using: .utf8)!),
-            outputLength: 32
-        )
-        self.sendKey    = SymmetricKey(data: sendMaterial)
-        self.receiveKey = SymmetricKey(data: recvMaterial)
-
+        _ = ephemeralPrivate
         return (
             senderIndex: senderIndex,
-            ephemeralPubKey: Data(ephemeralPubKey),
+            ephemeralPubKey: Data(ephemeralPrivate.publicKey.rawRepresentation),
             encryptedStatic: encryptedStatic,
             encryptedTimestamp: encryptedTimestamp
         )
     }
 
-    /// Assembles a complete Handshake Initiation message (148 bytes).
+    private var currentCipherKey = Data()
+
     public func buildInitiationMessage() throws -> Data {
-        let comps = try generateInitiationComponents()
-        return WireGuardMessages.buildInitiation(
-            senderIndex: comps.senderIndex,
-            ephemeralPubKey: comps.ephemeralPubKey,
-            encryptedStatic: comps.encryptedStatic,
-            encryptedTimestamp: comps.encryptedTimestamp
+        let components = try generateInitiationComponents()
+        var message = WireGuardMessages.buildInitiation(
+            senderIndex: components.senderIndex,
+            ephemeralPubKey: components.ephemeralPubKey,
+            encryptedStatic: components.encryptedStatic,
+            encryptedTimestamp: components.encryptedTimestamp
+        )
+        let mac1Key = try BLAKE2s.hash(
+            Data("mac1----".utf8) + Data(peerStaticPublic.rawRepresentation)
+        )
+        let mac1 = try BLAKE2s.hash(
+            Data(message.prefix(116)), key: mac1Key, outputLength: 16
+        )
+        message.replaceSubrange(116 ..< 132, with: mac1)
+        return message
+    }
+
+    public func processResponse(_ datagram: Data) throws -> SessionKeys {
+        guard datagram.count == WireGuardMessages.responseSize,
+              WireGuardMessages.messageType(from: datagram) == .response,
+              let response = WireGuardMessages.parseResponse(datagram),
+              response.receiverIndex == senderIndex,
+              let ephemeralPrivate
+        else {
+            throw WireGuardNoiseError.invalidResponse
+        }
+
+        let mac1Key = try BLAKE2s.hash(
+            Data("mac1----".utf8) + Data(staticPrivate.publicKey.rawRepresentation)
+        )
+        let expectedMAC1 = try BLAKE2s.hash(
+            Data(datagram.prefix(60)), key: mac1Key, outputLength: 16
+        )
+        guard constantTimeEqual(response.mac1, expectedMAC1) else {
+            throw WireGuardNoiseError.invalidMAC1
+        }
+
+        let responderEphemeral = try Curve25519.KeyAgreement.PublicKey(
+            rawRepresentation: response.ephemeralPubKey
+        )
+        try mixHash(response.ephemeralPubKey)
+        currentCipherKey = try mixKey(
+            ephemeralPrivate.sharedSecretFromKeyAgreement(with: responderEphemeral)
+        )
+        currentCipherKey = try mixKey(
+            staticPrivate.sharedSecretFromKeyAgreement(with: responderEphemeral)
+        )
+
+        let responseOutputs = kdf(
+            chainingKey: chainingKey, input: presharedKey, outputCount: 3
+        )
+        chainingKey = responseOutputs[0]
+        try mixHash(responseOutputs[1])
+        let plaintext = try decryptAndHash(
+            response.encryptedNothing, key: responseOutputs[2], nonceCounter: 0
+        )
+        guard plaintext.isEmpty else { throw WireGuardNoiseError.invalidResponse }
+
+        let split = kdf(chainingKey: chainingKey, input: Data(), outputCount: 2)
+        let keys = SessionKeys(
+            sendKey: SymmetricKey(data: split[0]),
+            receiveKey: SymmetricKey(data: split[1]),
+            peerSenderIndex: response.senderIndex
+        )
+        sendKey = keys.sendKey
+        receiveKey = keys.receiveKey
+        peerSenderIndex = response.senderIndex
+        return keys
+    }
+
+    private func beginHandshake() throws {
+        let protocolHash = try BLAKE2s.hash(Self.protocolName)
+        chainingKey = protocolHash
+        handshakeHash = try BLAKE2s.hash(
+            protocolHash + Data("WireGuard v1 zx2c4 2020-05-26".utf8)
+        )
+        try mixHash(Data(peerStaticPublic.rawRepresentation))
+
+        let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+        ephemeralPrivate = ephemeral
+        senderIndex = UInt32.random(in: 1 ... UInt32.max)
+
+        let ephemeralPublic = Data(ephemeral.publicKey.rawRepresentation)
+        try mixHash(ephemeralPublic)
+        currentCipherKey = try mixKey(
+            ephemeral.sharedSecretFromKeyAgreement(with: peerStaticPublic)
         )
     }
 
-    // MARK: - HKDF Helper
+    private func mixKey(_ secret: SharedSecret) throws -> Data {
+        let input = secret.withUnsafeBytes { Data($0) }
+        let outputs = kdf(chainingKey: chainingKey, input: input, outputCount: 2)
+        chainingKey = outputs[0]
+        return outputs[1]
+    }
 
-    private func deriveKey(
-        salt: Data,
-        ikm: SymmetricKey,
-        outputLength: Int
-    ) -> Data {
-        let derived = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: ikm,
-            salt: salt,
-            info: Data(),
-            outputByteCount: outputLength
+    private func mixHash(_ data: Data) throws {
+        handshakeHash = try BLAKE2s.hash(handshakeHash + data)
+    }
+
+    private func encryptAndHash(
+        _ plaintext: Data,
+        key: Data,
+        nonceCounter: UInt64
+    ) throws -> Data {
+        let box = try ChaChaPoly.seal(
+            plaintext,
+            using: SymmetricKey(data: key),
+            nonce: WireGuardOutboundHandler.makeNonce(counter: nonceCounter),
+            authenticating: handshakeHash
         )
-        return derived.withUnsafeBytes { Data($0) }
+        let ciphertext = box.ciphertext + box.tag
+        try mixHash(ciphertext)
+        return ciphertext
     }
 
-    private func deriveKey(
-        salt: Data,
-        ikm: SharedSecret,
-        outputLength: Int
-    ) -> Data {
-        let secretData = ikm.withUnsafeBytes { Data($0) }
-        return deriveKey(salt: salt, ikm: secretData, outputLength: outputLength)
-    }
-
-    private func deriveKey(
-        salt: Data,
-        ikm: Data,
-        outputLength: Int
-    ) -> Data {
-        let key = SymmetricKey(data: ikm)
-        let derived = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: key,
-            salt: salt,
-            info: Data(),
-            outputByteCount: outputLength
+    private func decryptAndHash(
+        _ ciphertextAndTag: Data,
+        key: Data,
+        nonceCounter: UInt64
+    ) throws -> Data {
+        guard ciphertextAndTag.count >= 16 else {
+            throw WireGuardNoiseError.invalidResponse
+        }
+        let split = ciphertextAndTag.count - 16
+        let box = try ChaChaPoly.SealedBox(
+            nonce: WireGuardOutboundHandler.makeNonce(counter: nonceCounter),
+            ciphertext: ciphertextAndTag.prefix(split),
+            tag: ciphertextAndTag.suffix(16)
         )
-        return derived.withUnsafeBytes { Data($0) }
+        let plaintext = try ChaChaPoly.open(
+            box, using: SymmetricKey(data: key), authenticating: handshakeHash
+        )
+        try mixHash(ciphertextAndTag)
+        return plaintext
     }
 
-    // MARK: - Convenience
+    private func kdf(
+        chainingKey: Data,
+        input: Data,
+        outputCount: Int
+    ) -> [Data] {
+        let temporaryKey = hmac(key: chainingKey, message: input)
+        var outputs: [Data] = []
+        var previous = Data()
+        for counter in 1 ... outputCount {
+            previous = hmac(
+                key: temporaryKey,
+                message: previous + Data([UInt8(counter)])
+            )
+            outputs.append(previous)
+        }
+        return outputs
+    }
 
-    /// Generates a new static key pair for persistent identity.
+    private func hmac(key: Data, message: Data) -> Data {
+        var normalized = key
+        if normalized.count > 64 {
+            normalized = (try? BLAKE2s.hash(normalized)) ?? Data()
+        }
+        normalized.append(contentsOf: repeatElement(0, count: 64 - normalized.count))
+        let innerPad = Data(normalized.map { $0 ^ 0x36 })
+        let outerPad = Data(normalized.map { $0 ^ 0x5c })
+        let inner = (try? BLAKE2s.hash(innerPad + message)) ?? Data()
+        return (try? BLAKE2s.hash(outerPad + inner)) ?? Data()
+    }
+
+    private func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        var difference: UInt8 = 0
+        for index in lhs.indices { difference |= lhs[index] ^ rhs[index] }
+        return difference == 0
+    }
+
+    private static func tai64nNow() -> Data {
+        let now = Date().timeIntervalSince1970
+        let seconds = UInt64(now.rounded(.down)) &+ tai64EpochOffset
+        let nanoseconds = UInt32((now - floor(now)) * 1_000_000_000)
+        var result = Data()
+        for shift in stride(from: 56, through: 0, by: -8) {
+            result.append(UInt8(truncatingIfNeeded: seconds >> UInt64(shift)))
+        }
+        for shift in stride(from: 24, through: 0, by: -8) {
+            result.append(UInt8(truncatingIfNeeded: nanoseconds >> UInt32(shift)))
+        }
+        return result
+    }
+
     public static func generateStaticKeyPair() -> Curve25519.KeyAgreement.PrivateKey {
         Curve25519.KeyAgreement.PrivateKey()
     }
 
-    /// Extracts the 32‑byte raw public key from a private key.
     public static func publicKeyData(
         from privateKey: Curve25519.KeyAgreement.PrivateKey
     ) -> Data {
         Data(privateKey.publicKey.rawRepresentation)
     }
 
-    /// Creates a `Curve25519.KeyAgreement.PublicKey` from raw 32‑byte data.
-    public static func publicKey(from data: Data) throws -> Curve25519.KeyAgreement.PublicKey {
+    public static func publicKey(
+        from data: Data
+    ) throws -> Curve25519.KeyAgreement.PublicKey {
         try Curve25519.KeyAgreement.PublicKey(rawRepresentation: data)
     }
+}
+
+public enum WireGuardNoiseError: Error, Equatable {
+    case invalidState
+    case invalidResponse
+    case invalidMAC1
 }

@@ -151,9 +151,9 @@ public final class TUN2SocksBridge: @unchecked Sendable {
         let (srcAddr, dstAddr) = extractAddresses(from: packet)
 
         let key = TCPSessionKey(
-            sourceIP: srcAddr,
+            sourceAddress: srcAddr,
             sourcePort: tcpHeader.sourcePort,
-            destinationIP: dstAddr,
+            destinationAddress: dstAddr,
             destinationPort: tcpHeader.destinationPort
         )
 
@@ -278,7 +278,7 @@ public final class TUN2SocksBridge: @unchecked Sendable {
 
     // MARK: - Packet Construction
 
-    /// Builds a raw IPv4 packet containing a TCP SYN‑ACK segment.
+    /// Builds a TCP SYN-ACK packet using the original address family.
     private func buildSYNACKPacket(
         packet: IPPacket,
         tcp: TCPHeader,
@@ -286,75 +286,60 @@ public final class TUN2SocksBridge: @unchecked Sendable {
         serverISN: UInt32,
         clientISN: UInt32
     ) throws -> Data {
-        // Build the TCP SYN‑ACK segment (20 bytes, no options).
         var tcpSegment = TCPBuilder.synAck(
-            srcPort: key.destinationPort,    // server port
-            dstPort: key.sourcePort,          // client port
+            srcPort: key.destinationPort,
+            dstPort: key.sourcePort,
             serverSeq: serverISN,
-            clientAck: clientISN + 1
+            clientAck: clientISN &+ 1
         )
-
-        // Compute the TCP checksum over the reversed pseudo‑header.
-        let checksum = TCPChecksum.computeIPv4(
-            sourceAddr: key.destinationIP,   // reversed: server is now source
-            destAddr: key.sourceIP,           // reversed: client is now dest
-            tcpSegment: tcpSegment
+        let checksum = computeTCPChecksum(
+            source: key.destinationAddress,
+            destination: key.sourceAddress,
+            segment: tcpSegment
         )
         tcpSegment[16] = UInt8(truncatingIfNeeded: checksum >> 8)
         tcpSegment[17] = UInt8(truncatingIfNeeded: checksum)
-
-        // Wrap in an IPv4 header.
-        return try assembleIPv4Packet(
-            sourceAddr: key.destinationIP,
-            destAddr: key.sourceIP,
-            protocol: 6,  // TCP
+        return try assemblePacket(
+            source: key.destinationAddress,
+            destination: key.sourceAddress,
+            nextHeader: 6,
             payload: tcpSegment
         )
     }
 
-    /// Builds a raw IPv4 packet containing a TCP RST segment.
     private func buildRST(
         packet: IPPacket,
         tcp: TCPHeader,
         key: TCPSessionKey
     ) -> ProcessResult {
-        let (srcAddr, dstAddr) = extractAddresses(from: packet)
-
         var rstSegment = TCPBuilder.rst(
             srcPort: key.destinationPort,
             dstPort: key.sourcePort,
             seq: 0,
             ack: tcp.sequenceNumber &+ 1
         )
-
-        let checksum = TCPChecksum.computeIPv4(
-            sourceAddr: dstAddr,
-            destAddr: srcAddr,
-            tcpSegment: rstSegment
+        let checksum = computeTCPChecksum(
+            source: key.destinationAddress,
+            destination: key.sourceAddress,
+            segment: rstSegment
         )
         rstSegment[16] = UInt8(truncatingIfNeeded: checksum >> 8)
         rstSegment[17] = UInt8(truncatingIfNeeded: checksum)
-
-        guard let ipPacket = try? assembleIPv4Packet(
-            sourceAddr: dstAddr,
-            destAddr: srcAddr,
-            protocol: 6,
+        guard let ipPacket = try? assemblePacket(
+            source: key.destinationAddress,
+            destination: key.sourceAddress,
+            nextHeader: 6,
             payload: rstSegment
-        ) else {
-            return .none
-        }
-
+        ) else { return .none }
         return .reply(ipPacket)
     }
 
-    /// Builds a FIN‑ACK reply for graceful connection teardown.
     private func buildFinAck(
         packet: IPPacket,
         tcp: TCPHeader,
         key: TCPSessionKey,
         session: TCPSession
     ) throws -> ProcessResult {
-        // Build a FIN‑ACK segment.
         var finAck = buildTCPHeaderBytes(
             srcPort: key.destinationPort,
             dstPort: key.sourcePort,
@@ -362,139 +347,133 @@ public final class TUN2SocksBridge: @unchecked Sendable {
             ack: session.clientNextSeq,
             flags: [.fin, .ack]
         )
-
-        let checksum = TCPChecksum.computeIPv4(
-            sourceAddr: key.destinationIP,
-            destAddr: key.sourceIP,
-            tcpSegment: finAck
+        let checksum = computeTCPChecksum(
+            source: key.destinationAddress,
+            destination: key.sourceAddress,
+            segment: finAck
         )
         finAck[16] = UInt8(truncatingIfNeeded: checksum >> 8)
         finAck[17] = UInt8(truncatingIfNeeded: checksum)
-
         session.state = .closed
         registry.remove(session.key)
-
-        let ipPacket = try assembleIPv4Packet(
-            sourceAddr: key.destinationIP,
-            destAddr: key.sourceIP,
-            protocol: 6,
+        return .reply(try assemblePacket(
+            source: key.destinationAddress,
+            destination: key.sourceAddress,
+            nextHeader: 6,
             payload: finAck
-        )
-
-        return .reply(ipPacket)
+        ))
     }
 
-    // MARK: - Helpers
-
-    /// Extracts source and destination IPv4 addresses from an `IPPacket`.
-    private func extractAddresses(
-        from packet: IPPacket
-    ) -> (source: IPv4Address, destination: IPv4Address) {
-        switch packet {
-        case .ipv4(let h):
-            return (h.sourceAddress, h.destinationAddress)
-        case .ipv6:
-            // Map IPv6 to IPv4 for the session key when possible;
-            // for now this path is not exercised in tests.
-            // We use a placeholder — production code should handle
-            // IPv6‑mapped‑IPv4 or dual‑stack properly.
-            return (
-                IPv4Address(0, 0, 0, 0),
-                IPv4Address(0, 0, 0, 0)
-            )
+    private func computeTCPChecksum(
+        source: IPAddress,
+        destination: IPAddress,
+        segment: [UInt8]
+    ) -> UInt16 {
+        switch (source, destination) {
+        case (.ipv4(let source), .ipv4(let destination)):
+            TCPChecksum.computeIPv4(sourceAddr: source, destAddr: destination, tcpSegment: segment)
+        case (.ipv6(let source), .ipv6(let destination)):
+            TCPChecksum.computeIPv6(sourceAddr: source, destAddr: destination, tcpSegment: segment)
+        default:
+            0
         }
     }
 
-    /// Generates a cryptographically random 32‑bit initial sequence number.
-    private func generateISN() -> UInt32 {
-        UInt32.random(in: 1 ... UInt32.max)
-    }
-
-    /// Assembles a complete IPv4 packet (header + payload) with correct
-    /// Total Length and a zeroed checksum (the kernel typically recomputes
-    /// the IP header checksum when writing to a TUN interface).
-    private func assembleIPv4Packet(
-        sourceAddr: IPv4Address,
-        destAddr: IPv4Address,
-        protocol: UInt8,
+    private func assemblePacket(
+        source: IPAddress,
+        destination: IPAddress,
+        nextHeader: UInt8,
         payload: [UInt8]
     ) throws -> Data {
-        let headerLength = 20
-        let totalLength  = headerLength + payload.count
-
-        var bytes = [UInt8](repeating: 0, count: totalLength)
-
-        // Version (4) | IHL (5)
-        bytes[0] = 0x45
-        // ToS
-        bytes[1] = 0x00
-        // Total Length
-        bytes[2] = UInt8(truncatingIfNeeded: totalLength >> 8)
-        bytes[3] = UInt8(truncatingIfNeeded: totalLength)
-        // Identification (0)
-        bytes[4] = 0x00; bytes[5] = 0x00
-        // Flags + Fragment Offset (0)
-        bytes[6] = 0x00; bytes[7] = 0x00
-        // TTL (64)
-        bytes[8] = 0x40
-        // Protocol
-        bytes[9] = `protocol`
-        // Header Checksum (0 — kernel fills it in)
-        bytes[10] = 0x00; bytes[11] = 0x00
-        // Source Address
-        bytes[12] = sourceAddr.octet0
-        bytes[13] = sourceAddr.octet1
-        bytes[14] = sourceAddr.octet2
-        bytes[15] = sourceAddr.octet3
-        // Destination Address
-        bytes[16] = destAddr.octet0
-        bytes[17] = destAddr.octet1
-        bytes[18] = destAddr.octet2
-        bytes[19] = destAddr.octet3
-        // Payload
-        for (i, byte) in payload.enumerated() {
-            bytes[headerLength + i] = byte
+        switch (source, destination) {
+        case (.ipv4(let src), .ipv4(let dst)):
+            return try assembleIPv4Packet(sourceAddr: src, destAddr: dst,
+                                          protocol: nextHeader, payload: payload)
+        case (.ipv6(let src), .ipv6(let dst)):
+            let totalLength = 40 + payload.count
+            guard totalLength <= Int(UInt16.max) else {
+                throw IPPacketParser.ParseError.invalidTotalLength(
+                    declared: totalLength, minimum: 40
+                )
+            }
+            var bytes = [UInt8](repeating: 0, count: totalLength)
+            bytes[0] = 0x60
+            bytes[4] = UInt8(truncatingIfNeeded: payload.count >> 8)
+            bytes[5] = UInt8(truncatingIfNeeded: payload.count)
+            bytes[6] = nextHeader
+            bytes[7] = 64
+            bytes[8 ..< 24] = src.bytes[...]
+            bytes[24 ..< 40] = dst.bytes[...]
+            bytes.replaceSubrange(40 ..< totalLength, with: payload)
+            return Data(bytes)
+        default:
+            throw IPPacketParser.ParseError.invalidVersion(0)
         }
-
-        return Data(bytes)
     }
 
-    /// Builds a generic 20‑byte TCP header with the given parameters.
-    /// The checksum field is set to zero (caller must compute and fill it).
-    /// When `session` is provided, its `advertisedWindow` is used for
-    /// backpressure‑aware flow control.
+    /// Builds a generic 20-byte TCP header. The caller computes and writes
+    /// the checksum after selecting the matching IPv4 or IPv6 pseudo-header.
     private func buildTCPHeaderBytes(
         srcPort: UInt16,
         dstPort: UInt16,
         seq: UInt32,
         ack: UInt32,
         flags: TCPFlags,
-        session: TCPSession? = nil
+        window: UInt16 = TCPSession.maxWindow
     ) -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: 20)
+        var segment = [UInt8](repeating: 0, count: 20)
+        segment[0] = UInt8(truncatingIfNeeded: srcPort >> 8)
+        segment[1] = UInt8(truncatingIfNeeded: srcPort)
+        segment[2] = UInt8(truncatingIfNeeded: dstPort >> 8)
+        segment[3] = UInt8(truncatingIfNeeded: dstPort)
+        segment[4] = UInt8(truncatingIfNeeded: seq >> 24)
+        segment[5] = UInt8(truncatingIfNeeded: seq >> 16)
+        segment[6] = UInt8(truncatingIfNeeded: seq >> 8)
+        segment[7] = UInt8(truncatingIfNeeded: seq)
+        segment[8] = UInt8(truncatingIfNeeded: ack >> 24)
+        segment[9] = UInt8(truncatingIfNeeded: ack >> 16)
+        segment[10] = UInt8(truncatingIfNeeded: ack >> 8)
+        segment[11] = UInt8(truncatingIfNeeded: ack)
+        segment[12] = 0x50
+        segment[13] = flags.rawValue
+        segment[14] = UInt8(truncatingIfNeeded: window >> 8)
+        segment[15] = UInt8(truncatingIfNeeded: window)
+        return segment
+    }
 
-        bytes[0] = UInt8(truncatingIfNeeded: srcPort >> 8)
-        bytes[1] = UInt8(truncatingIfNeeded: srcPort)
-        bytes[2] = UInt8(truncatingIfNeeded: dstPort >> 8)
-        bytes[3] = UInt8(truncatingIfNeeded: dstPort)
-        bytes[4] = UInt8(truncatingIfNeeded: seq >> 24)
-        bytes[5] = UInt8(truncatingIfNeeded: seq >> 16)
-        bytes[6] = UInt8(truncatingIfNeeded: seq >>  8)
-        bytes[7] = UInt8(truncatingIfNeeded: seq)
-        bytes[8] = UInt8(truncatingIfNeeded: ack >> 24)
-        bytes[9] = UInt8(truncatingIfNeeded: ack >> 16)
-        bytes[10] = UInt8(truncatingIfNeeded: ack >>  8)
-        bytes[11] = UInt8(truncatingIfNeeded: ack)
-        bytes[12] = 0x50  // Data Offset = 5
-        bytes[13] = flags.rawValue
-        // Dynamic window size — scaled by backpressure.
-        let window = session?.advertisedWindow ?? 65535
-        bytes[14] = UInt8(truncatingIfNeeded: window >> 8)
-        bytes[15] = UInt8(truncatingIfNeeded: window)
-        bytes[16] = 0x00; bytes[17] = 0x00  // checksum placeholder
-        bytes[18] = 0x00; bytes[19] = 0x00  // urgent pointer
+    private func extractAddresses(from packet: IPPacket) -> (source: IPAddress, destination: IPAddress) {
+        switch packet {
+        case .ipv4(let header):
+            return (.ipv4(header.sourceAddress), .ipv4(header.destinationAddress))
+        case .ipv6(let header):
+            return (.ipv6(header.sourceAddress), .ipv6(header.destinationAddress))
+        }
+    }
 
-        return bytes
+    private func generateISN() -> UInt32 {
+        UInt32.random(in: 1 ... UInt32.max)
+    }
+
+    private func assembleIPv4Packet(
+        sourceAddr: IPv4Address,
+        destAddr: IPv4Address,
+        protocol: UInt8,
+        payload: [UInt8]
+    ) throws -> Data {
+        let totalLength = 20 + payload.count
+        guard totalLength <= Int(UInt16.max) else {
+            throw IPPacketParser.ParseError.invalidTotalLength(declared: totalLength, minimum: 20)
+        }
+        var bytes = [UInt8](repeating: 0, count: totalLength)
+        bytes[0] = 0x45
+        bytes[2] = UInt8(truncatingIfNeeded: totalLength >> 8)
+        bytes[3] = UInt8(truncatingIfNeeded: totalLength)
+        bytes[8] = 64
+        bytes[9] = `protocol`
+        bytes[12 ..< 16] = sourceAddr.bytes[...]
+        bytes[16 ..< 20] = destAddr.bytes[...]
+        bytes.replaceSubrange(20 ..< totalLength, with: payload)
+        return Data(bytes)
     }
 
     // MARK: - ICMP Unreachable Injection

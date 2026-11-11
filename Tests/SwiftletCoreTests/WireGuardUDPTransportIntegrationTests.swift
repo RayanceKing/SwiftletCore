@@ -5,18 +5,11 @@ import CryptoKit
 import Testing
 @testable import SwiftletCore
 
-// MARK: - Helpers
-
 private enum WGTestTimeout: Error { case expired }
 
-private func wgWithTimeout<T: Sendable>(
-    _ future: EventLoopFuture<T>,
-    seconds: Int64 = 6
-) async throws -> T {
+private func wgWithTimeout<T: Sendable>(_ future: EventLoopFuture<T>, seconds: Int64 = 6) async throws -> T {
     let promise = future.eventLoop.makePromise(of: T.self)
-    let timeout = future.eventLoop.scheduleTask(in: .seconds(seconds)) {
-        promise.fail(WGTestTimeout.expired)
-    }
+    let timeout = future.eventLoop.scheduleTask(in: .seconds(seconds)) { promise.fail(WGTestTimeout.expired) }
     future.whenComplete { result in
         timeout.cancel()
         promise.completeWith(result)
@@ -24,7 +17,7 @@ private func wgWithTimeout<T: Sendable>(
     return try await promise.futureResult.get()
 }
 
-private final class WGLockedBox<Value>: @unchecked Sendable {
+private final class WGBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
     init(_ value: Value) { self.value = value }
@@ -35,183 +28,179 @@ private final class WGLockedBox<Value>: @unchecked Sendable {
     }
 }
 
-private struct WGPacketState {
-    var packets: [Data] = []
-    var waiters: [(count: Int, promise: EventLoopPromise<[Data]>)] = []
+private struct WGPeerState {
+    var gotInitiation = false
+    var gotTransport = false
+    var received: [Data] = []
 }
 
-private final class WGPacketCollector: @unchecked Sendable {
-    private let box = WGLockedBox(WGPacketState())
+private struct WGCollectorState {
+    var packets: [Data] = []
+    var waiters: [(Int, EventLoopPromise<[Data]>)] = []
+}
 
-    func append(_ data: Data) {
+private final class WGCollector: @unchecked Sendable {
+    private let box = WGBox(WGCollectorState())
+    func append(_ packet: Data) {
         box.withValue { state in
-            state.packets.append(data)
-            state.waiters.removeAll { waiter in
-                guard state.packets.count >= waiter.count else { return false }
-                waiter.promise.succeed(state.packets)
+            state.packets.append(packet)
+            state.waiters.removeAll { count, promise in
+                guard state.packets.count >= count else { return false }
+                promise.succeed(state.packets)
                 return true
             }
         }
     }
-
-    func waitFor(_ count: Int, on loop: EventLoop) -> EventLoopFuture<[Data]> {
+    func wait(_ count: Int, on loop: EventLoop) -> EventLoopFuture<[Data]> {
         let promise = loop.makePromise(of: [Data].self)
         box.withValue { state in
-            if state.packets.count >= count {
-                promise.succeed(state.packets)
-            } else {
-                state.waiters.append((count, promise))
-            }
+            if state.packets.count >= count { promise.succeed(state.packets) }
+            else { state.waiters.append((count, promise)) }
         }
         return promise.futureResult
     }
 }
 
-private struct WGServerState {
-    var sawInitiation = false
-    var sawTransportData = false
-    var decrypted: [Data] = []
-}
-
-// MARK: - Conforming test peer
-
-/// Implements the same simplified Noise variant as `WireGuardNoiseMachine`:
-/// it derives the chaining key from DH(peerStatic, clientEphemeral), answers
-/// Type 1 with Type 2, then decrypts/echoes Type 4 datagrams.
-private final class WGTestPeerHandler: ChannelInboundHandler,
-                                        @unchecked Sendable {
+private final class StandardWGPeer: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = AddressedEnvelope<ByteBuffer>
-
     private let staticPrivate: Curve25519.KeyAgreement.PrivateKey
-    private let box: WGLockedBox<WGServerState>
-    private var sendKey: SymmetricKey?   // key used to encrypt replies
-    private var receiveKey: SymmetricKey? // key used to decrypt client data
+    private let state: WGBox<WGPeerState>
+    private var sendKey: SymmetricKey?
+    private var receiveKey: SymmetricKey?
     private var senderIndex: UInt32 = 0
-    private var replyCounter: UInt64 = 0
+    private var receiverIndex: UInt32 = 0
+    private var sendCounter: UInt64 = 0
 
-    init(
-        staticPrivate: Curve25519.KeyAgreement.PrivateKey,
-        box: WGLockedBox<WGServerState>
-    ) {
+    init(staticPrivate: Curve25519.KeyAgreement.PrivateKey, state: WGBox<WGPeerState>) {
         self.staticPrivate = staticPrivate
-        self.box = box
+        self.state = state
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let envelope = unwrapInboundIn(data)
         var buffer = envelope.data
-        guard let bytes = buffer.readBytes(length: buffer.readableBytes)
-        else { return }
-        let datagram = Data(bytes)
-
-        switch WireGuardMessages.messageType(from: datagram) {
-        case .initiation:
-            handleInitiation(datagram, to: envelope.remoteAddress, context: context)
-        case .transport:
-            handleTransport(datagram, to: envelope.remoteAddress, context: context)
-        default:
-            break
+        guard let bytes = buffer.readBytes(length: buffer.readableBytes) else { return }
+        let packet = Data(bytes)
+        switch WireGuardMessages.messageType(from: packet) {
+        case .initiation: receiveInitiation(packet, address: envelope.remoteAddress, context: context)
+        case .transport: receiveTransport(packet, address: envelope.remoteAddress, context: context)
+        default: break
         }
     }
 
-    private func handleInitiation(
-        _ datagram: Data,
-        to address: SocketAddress,
-        context: ChannelHandlerContext
-    ) {
-        guard let initiation = WireGuardMessages.parseInitiation(datagram) else { return }
-        box.withValue { $0.sawInitiation = true }
+    private func receiveInitiation(_ packet: Data, address: SocketAddress, context: ChannelHandlerContext) {
+        guard let initMessage = WireGuardMessages.parseInitiation(packet) else { return }
+        receiverIndex = initMessage.senderIndex
+        state.withValue { $0.gotInitiation = true }
         do {
-            let ephemeral = try Curve25519.KeyAgreement.PublicKey(
-                rawRepresentation: initiation.ephemeralPubKey
-            )
-            let shared = try staticPrivate.sharedSecretFromKeyAgreement(with: ephemeral)
-            let secretData = shared.withUnsafeBytes { Data($0) }
-            let label = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".data(using: .utf8)!
-            let chainingKey = hkdf(ikm: secretData, salt: label)
-            // Client encrypts with "send" and decrypts with "recv".
-            receiveKey = SymmetricKey(data: hkdf(
-                ikm: Data("send".utf8), salt: chainingKey
-            ))
-            sendKey = SymmetricKey(data: hkdf(
-                ikm: Data("recv".utf8), salt: chainingKey
-            ))
+            let clientEphemeral = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: initMessage.ephemeralPubKey)
+            let protocolHash = try BLAKE2s.hash(Data("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".utf8))
+            var ck = protocolHash
+            var h = try BLAKE2s.hash(protocolHash + Data("WireGuard v1 zx2c4 2020-05-26".utf8))
+            h = try BLAKE2s.hash(h + Data(staticPrivate.publicKey.rawRepresentation))
+            h = try BLAKE2s.hash(h + initMessage.ephemeralPubKey)
+            let es = try staticPrivate.sharedSecretFromKeyAgreement(with: clientEphemeral)
+            let first = mixKey(&ck, es)
+            let clientStaticRaw = try open(initMessage.encryptedStatic, key: first[1], h: h)
+            h = try BLAKE2s.hash(h + initMessage.encryptedStatic)
+            let clientStatic = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: clientStaticRaw)
+            let ss = try staticPrivate.sharedSecretFromKeyAgreement(with: clientStatic)
+            let second = mixKey(&ck, ss)
+            _ = try open(initMessage.encryptedTimestamp, key: second[1], h: h)
+            h = try BLAKE2s.hash(h + initMessage.encryptedTimestamp)
 
+            let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+            let ephemeralPublic = Data(ephemeral.publicKey.rawRepresentation)
+            h = try BLAKE2s.hash(h + ephemeralPublic)
+            let ee = try ephemeral.sharedSecretFromKeyAgreement(with: clientEphemeral)
+            _ = mixKey(&ck, ee)
+            let se = try ephemeral.sharedSecretFromKeyAgreement(with: clientStatic)
+            _ = mixKey(&ck, se)
+            let pskMix = kdf(ck, Data(repeating: 0, count: 32), 3)
+            ck = pskMix[0]
+            h = try BLAKE2s.hash(h + pskMix[1])
+            let encryptedNothing = try seal(Data(), key: pskMix[2], h: h)
+            let split = kdf(ck, Data(), 2)
+            receiveKey = SymmetricKey(data: split[0])
+            sendKey = SymmetricKey(data: split[1])
             senderIndex = UInt32.random(in: 1 ... UInt32.max)
-            let response = WireGuardMessages.buildResponse(
+            var response = WireGuardMessages.buildResponse(
                 senderIndex: senderIndex,
-                receiverIndex: initiation.senderIndex,
-                ephemeralPubKey: Data(repeating: 0xAB, count: 32),
-                encryptedNothing: Data(repeating: 0, count: 16)
+                receiverIndex: initMessage.senderIndex,
+                ephemeralPubKey: ephemeralPublic,
+                encryptedNothing: encryptedNothing
             )
+            let macKey = try BLAKE2s.hash(Data("mac1----".utf8) + Data(clientStatic.rawRepresentation))
+            let mac = try BLAKE2s.hash(Data(response.prefix(60)), key: macKey, outputLength: 16)
+            response.replaceSubrange(60 ..< 76, with: mac)
             var out = context.channel.allocator.buffer(capacity: response.count)
             out.writeBytes(response)
-            context.channel.writeAndFlush(
-                AddressedEnvelope(remoteAddress: address, data: out),
-                promise: nil
-            )
+            context.channel.writeAndFlush(AddressedEnvelope(remoteAddress: address, data: out), promise: nil)
         } catch {
             context.close(promise: nil)
         }
     }
 
-    private func handleTransport(
-        _ datagram: Data,
-        to address: SocketAddress,
-        context: ChannelHandlerContext
-    ) {
-        guard let parsed = WireGuardMessages.parseTransportData(datagram),
-              let receiveKey, let sendKey
-        else { return }
-        box.withValue { $0.sawTransportData = true }
+    private func receiveTransport(_ packet: Data, address: SocketAddress, context: ChannelHandlerContext) {
+        guard let frame = WireGuardMessages.parseTransportData(packet),
+              let receiveKey, let sendKey else { return }
+        state.withValue { $0.gotTransport = true }
         do {
             let plaintext = try WireGuardOutboundHandler.decryptPayload(
-                encryptedPayload: parsed.encryptedPayload,
-                key: receiveKey,
-                counter: parsed.counter
+                encryptedPayload: frame.encryptedPayload, key: receiveKey, counter: frame.counter
             )
-            box.withValue { $0.decrypted.append(plaintext) }
-            // An empty plaintext is a keepalive; WireGuard does not reply.
+            state.withValue { $0.received.append(plaintext) }
             guard !plaintext.isEmpty else { return }
             let encrypted = try WireGuardOutboundHandler.encryptPayload(
-                plaintext: plaintext, key: sendKey, counter: replyCounter
+                plaintext: plaintext, key: sendKey, counter: sendCounter
             )
-            let reply = WireGuardMessages.buildTransportData(
-                receiverIndex: senderIndex,
-                counter: replyCounter,
-                encryptedPayload: encrypted
+            let response = WireGuardMessages.buildTransportData(
+                receiverIndex: receiverIndex, counter: sendCounter, encryptedPayload: encrypted
             )
-            replyCounter &+= 1
-            var out = context.channel.allocator.buffer(capacity: reply.count)
-            out.writeBytes(reply)
-            context.channel.writeAndFlush(
-                AddressedEnvelope(remoteAddress: address, data: out),
-                promise: nil
-            )
-        } catch {
-            // AEAD failure — ignore, the test will time out and report it.
-        }
+            sendCounter += 1
+            var out = context.channel.allocator.buffer(capacity: response.count)
+            out.writeBytes(response)
+            context.channel.writeAndFlush(AddressedEnvelope(remoteAddress: address, data: out), promise: nil)
+        } catch { }
     }
 
-    private func hkdf(ikm: Data, salt: Data) -> Data {
-        let derived = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: ikm),
-            salt: salt, info: Data(), outputByteCount: 32
-        )
-        return derived.withUnsafeBytes { Data($0) }
+    private func mixKey(_ ck: inout Data, _ secret: SharedSecret) -> [Data] {
+        let raw = secret.withUnsafeBytes { Data($0) }
+        let result = kdf(ck, raw, 2)
+        ck = result[0]
+        return result
+    }
+    private func kdf(_ ck: Data, _ input: Data, _ count: Int) -> [Data] {
+        let temp = hmac(ck, input)
+        var previous = Data()
+        return (1 ... count).map { i in
+            previous = hmac(temp, previous + Data([UInt8(i)]))
+            return previous
+        }
+    }
+    private func hmac(_ key: Data, _ message: Data) -> Data {
+        var padded = key
+        padded.append(contentsOf: repeatElement(0, count: 64 - padded.count))
+        let inner = try! BLAKE2s.hash(Data(padded.map { $0 ^ 0x36 }) + message)
+        return try! BLAKE2s.hash(Data(padded.map { $0 ^ 0x5c }) + inner)
+    }
+    private func seal(_ text: Data, key: Data, h: Data) throws -> Data {
+        let box = try ChaChaPoly.seal(text, using: SymmetricKey(data: key), nonce: WireGuardOutboundHandler.makeNonce(counter: 0), authenticating: h)
+        return box.ciphertext + box.tag
+    }
+    private func open(_ bytes: Data, key: Data, h: Data) throws -> Data {
+        guard bytes.count >= 16 else { throw CryptoKitError.authenticationFailure }
+        let split = bytes.count - 16
+        let box = try ChaChaPoly.SealedBox(nonce: WireGuardOutboundHandler.makeNonce(counter: 0), ciphertext: bytes.prefix(split), tag: bytes.suffix(16))
+        return try ChaChaPoly.open(box, using: SymmetricKey(data: key), authenticating: h)
     }
 }
 
-// MARK: - Tests
-
 @Suite("WireGuard UDP live session")
 struct WireGuardUDPTransportIntegrationTests {
-
     @Test func endpointParsingHandlesIPv4AndIPv6() {
-        let v4 = WireGuardUDPTransport.parseEndpoint("127.0.0.1:51820")
-        #expect(v4?.port == 51820)
-        let v6 = WireGuardUDPTransport.parseEndpoint("[::1]:51820")
-        #expect(v6?.port == 51820)
+        #expect(WireGuardUDPTransport.parseEndpoint("127.0.0.1:51820")?.port == 51820)
+        #expect(WireGuardUDPTransport.parseEndpoint("[::1]:51820")?.port == 51820)
         #expect(WireGuardUDPTransport.parseEndpoint("nonsense") == nil)
         #expect(WireGuardUDPTransport.parseEndpoint("127.0.0.1:0") == nil)
     }
@@ -226,17 +215,12 @@ struct WireGuardUDPTransportIntegrationTests {
             reservedBytes: nil, addresses: nil, mtu: nil
         )
         do {
-            _ = try await ProxyConnectionFactory(node: node)
-                .connect(
-                    on: group.next(),
-                    target: ProxyTarget(host: "example.com", port: 80)
-                ).get()
+            _ = try await ProxyConnectionFactory(node: node).connect(
+                on: group.next(), target: ProxyTarget(host: "example.com", port: 80)
+            ).get()
             Issue.record("WireGuard must not be dialled as a TCP stream")
         } catch let error as ProxyConnectionError {
-            guard case .wireGuardRequiresPacketTunnel = error else {
-                Issue.record("unexpected error: \(error)")
-                return
-            }
+            guard case .wireGuardRequiresPacketTunnel = error else { Issue.record("unexpected error: \(error)"); return }
         }
     }
 
@@ -244,54 +228,45 @@ struct WireGuardUDPTransportIntegrationTests {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         defer { Task { try? await group.shutdownGracefully() } }
         let loop = group.next()
-
-        let clientStatic = Curve25519.KeyAgreement.PrivateKey()
-        let peerStatic = Curve25519.KeyAgreement.PrivateKey()
-        let stateBox = WGLockedBox(WGServerState())
-
+        let client = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey()
+        let peerState = WGBox(WGPeerState())
         let server = try await DatagramBootstrap(group: group)
             .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-            .channelInitializer { channel in
-                channel.pipeline.addHandler(
-                    WGTestPeerHandler(
-                        staticPrivate: peerStatic, box: stateBox
-                    )
-                )
-            }
+            .channelInitializer { channel in channel.pipeline.addHandler(StandardWGPeer(staticPrivate: peer, state: peerState)) }
             .bind(host: "127.0.0.1", port: 0).get()
         defer { server.close(promise: nil) }
-        guard let port = server.localAddress?.port else {
-            Issue.record("peer has no port")
-            return
-        }
-
+        guard let port = server.localAddress?.port else { Issue.record("missing peer port"); return }
         let transport = try WireGuardUDPTransport(
             group: group,
-            privateKeyBase64: clientStatic.rawRepresentation.base64EncodedString(),
-            peerPublicKeyBase64: peerStatic.publicKey.rawRepresentation
-                .base64EncodedString(),
-            endpoint: "127.0.0.1:\(port)",
-            keepaliveSeconds: 60
+            privateKeyBase64: client.rawRepresentation.base64EncodedString(),
+            peerPublicKeyBase64: peer.publicKey.rawRepresentation.base64EncodedString(),
+            endpoint: "127.0.0.1:\(port)", keepaliveSeconds: 60
         )
         defer { transport.stop() }
-
-        let collector = WGPacketCollector()
-        try await wgWithTimeout(
-            transport.start { packet in collector.append(packet) }
-        )
+        let collector = WGCollector()
+        do {
+            try await wgWithTimeout(transport.start { collector.append($0) })
+        } catch {
+            let snapshot = peerState.withValue { $0 }
+            Issue.record("handshake failed: \(error); initiation=\(snapshot.gotInitiation), transport=\(snapshot.gotTransport), ready=\(transport.isReady)")
+            return
+        }
         #expect(transport.isReady)
-
-        let innerPacket = Data("wg-inner-ip-packet-over-real-udp".utf8)
-        let wait = collector.waitFor(1, on: loop)
-        transport.sendPacket(innerPacket)
-        let received = try await wgWithTimeout(wait)
-        #expect(received.first == innerPacket)
-
-        let snapshot = stateBox.withValue { $0 }
-        #expect(snapshot.sawInitiation)
-        #expect(snapshot.sawTransportData)
-        #expect(snapshot.decrypted.contains(innerPacket))
-        #expect(transport.packetsSent >= 1)
-        #expect(transport.packetsReceived >= 1)
+        let payload = Data("wg-inner-packet".utf8)
+        let response = collector.wait(1, on: loop)
+        transport.sendPacket(payload)
+        do {
+            let received = try await wgWithTimeout(response)
+            #expect(received.first == payload)
+        } catch {
+            let snapshot = peerState.withValue { $0 }
+            Issue.record("Type-4 wait failed: \(error); peer transport=\(snapshot.gotTransport), decrypted=\(snapshot.received.count), sent=\(transport.packetsSent), received=\(transport.packetsReceived)")
+            return
+        }
+        let snapshot = peerState.withValue { $0 }
+        #expect(snapshot.gotInitiation)
+        #expect(snapshot.gotTransport)
+        #expect(snapshot.received.contains(payload))
     }
 }

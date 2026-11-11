@@ -248,9 +248,8 @@ import Foundation
     }
 }
 
-/// The parser should gracefully handle a datagram whose declared total
-/// length exceeds the actual available data (truncated payload).
-@Test func truncatedPayloadIsAccepted() async throws {
+/// A declared IPv4 length that exceeds the available bytes is malformed.
+@Test func truncatedIPv4PayloadThrows() async {
     // Declare Total Length = 60, but only provide 30 bytes.
     var bytes: [UInt8] = [
         0x45, 0x00, 0x00, 0x3C, // Ver=4, IHL=5, Total Length = 60
@@ -262,16 +261,9 @@ import Foundation
     // Append only 10 more bytes (total 30, not 60).
     bytes.append(contentsOf: [UInt8](repeating: 0xCC, count: 10))
 
-    // Should NOT throw — the parser clamps to available data.
-    let result = try IPPacketParser.parse(Data(bytes))
-    guard case .ipv4(let h) = result else {
-        Issue.record("Expected IPv4")
-        return
+    #expect(throws: IPPacketParser.ParseError.insufficientData(needed: 60, available: 30)) {
+        _ = try IPPacketParser.parse(Data(bytes))
     }
-    // totalLength still reflects the declared value…
-    #expect(h.totalLength == 60)
-    // …but the actual payload is clamped.
-    #expect(h.payloadLength == 10)
 }
 
 // MARK: - IPv4Address / IPv6Address Formatting

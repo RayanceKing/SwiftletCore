@@ -11,6 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 @preconcurrency import NIOCore
+import Foundation
+
 
 // MARK: - IP Version
 
@@ -196,7 +198,60 @@ extension IPv6Address: CustomStringConvertible {
     }
 }
 
-// MARK: - IPv4 Header
+
+public enum IPAddress: Sendable, Hashable, CustomStringConvertible {
+    case ipv4(IPv4Address)
+    case ipv6(IPv6Address)
+
+    public var description: String {
+        switch self {
+        case .ipv4(let address): address.description
+        case .ipv6(let address): address.description
+        }
+    }
+
+    public var version: IPVersion {
+        switch self {
+        case .ipv4: .ipv4
+        case .ipv6: .ipv6
+        }
+    }
+
+    public var ipv4Address: IPv4Address? {
+        guard case .ipv4(let address) = self else { return nil }
+        return address
+    }
+
+    public var ipv6Address: IPv6Address? {
+        guard case .ipv6(let address) = self else { return nil }
+        return address
+    }
+}
+
+extension IPv4Address {
+    public var bytes: [UInt8] { [octet0, octet1, octet2, octet3] }
+}
+
+extension IPv6Address {
+    public init?(bytes: [UInt8]) {
+        guard bytes.count == 16 else { return nil }
+        self.upper = bytes.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        self.lower = bytes.suffix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    }
+
+    public var bytes: [UInt8] {
+        (0 ..< 8).map { UInt8(truncatingIfNeeded: upper >> UInt64((7 - $0) * 8)) }
+            + (0 ..< 8).map { UInt8(truncatingIfNeeded: lower >> UInt64((7 - $0) * 8)) }
+    }
+}
+
+extension IPv4Address {
+    public init(networkByteOrder bytes: [UInt8]) {
+        precondition(bytes.count == 4)
+        self.init(bytes[0], bytes[1], bytes[2], bytes[3])
+    }
+}
+
 
 /// The parsed fields of an IPv4 packet header (RFC 791).
 ///

@@ -182,16 +182,21 @@ public enum IPPacketParser {
             )
         }
 
-        // The datagram may be truncated — clamp to what we actually have.
-        let actualDatagramLength = min(Int(totalLength), buffer.readableBytes)
-        let payloadLength = actualDatagramLength - headerLength
+        guard Int(totalLength) <= buffer.readableBytes else {
+            throw ParseError.insufficientData(
+                needed: Int(totalLength),
+                available: buffer.readableBytes
+            )
+        }
+
+        let payloadLength = Int(totalLength) - headerLength
 
         // ---- Zero‑copy payload slice -------------------------------------
         let payloadStart = startIndex + headerLength
         let payloadSlice = buffer.getSlice(at: payloadStart, length: payloadLength)!
 
         // ---- Consume the entire datagram ---------------------------------
-        buffer.moveReaderIndex(forwardBy: actualDatagramLength)
+        buffer.moveReaderIndex(forwardBy: Int(totalLength))
 
         return IPv4Header(
             version:                version,
@@ -272,13 +277,7 @@ public enum IPPacketParser {
         // the declared payload.
         let totalDatagramLength = headerLength + Int(payloadLength)
 
-        // Clamp to what is actually available (graceful truncation).
-        let actualDatagramLength = min(totalDatagramLength, buffer.readableBytes)
-        let actualPayloadLength  = actualDatagramLength - headerLength
-
-        guard actualPayloadLength >= 0 else {
-            // Should be unreachable — buffer.readableBytes >= 40 was
-            // already checked, and headerLength == 40.
+        guard totalDatagramLength <= buffer.readableBytes else {
             throw ParseError.insufficientData(
                 needed: totalDatagramLength,
                 available: buffer.readableBytes
@@ -287,10 +286,10 @@ public enum IPPacketParser {
 
         // ---- Zero‑copy payload slice -------------------------------------
         let payloadStart = startIndex + headerLength
-        let payloadSlice = buffer.getSlice(at: payloadStart, length: actualPayloadLength)!
+        let payloadSlice = buffer.getSlice(at: payloadStart, length: Int(payloadLength))!
 
         // ---- Consume the entire datagram ---------------------------------
-        buffer.moveReaderIndex(forwardBy: actualDatagramLength)
+        buffer.moveReaderIndex(forwardBy: totalDatagramLength)
 
         return IPv6Header(
             version:            version,

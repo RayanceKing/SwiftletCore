@@ -219,6 +219,8 @@ public actor SessionDiagnosticsTracker {
 
     /// Total sessions closed.
     public private(set) var totalSessionsClosed: UInt64 = 0
+    private var totalUploadBytes: UInt64 = 0
+    private var totalDownloadBytes: UInt64 = 0
 
     // MARK: - Initialisation
 
@@ -285,6 +287,8 @@ public actor SessionDiagnosticsTracker {
 
     /// Atomically increments the byte counters for a session.
     public func incrementTraffic(id: UUID, bytesIn: UInt64, bytesOut: UInt64) {
+        totalUploadBytes &+= bytesIn
+        totalDownloadBytes &+= bytesOut
         guard snapshots[id] != nil else { return }
         snapshots[id]?.addTraffic(bytesIn: bytesIn, bytesOut: bytesOut)
     }
@@ -325,6 +329,15 @@ public actor SessionDiagnosticsTracker {
     /// The total number of active sessions.
     public var activeCount: Int { activeOrder.count }
 
+    public func trafficStatistics() -> TrafficStatistics {
+        TrafficStatistics(
+            uploadBytes: totalUploadBytes,
+            downloadBytes: totalDownloadBytes,
+            activeConnections: activeOrder.count,
+            totalConnections: totalSessionsCreated
+        )
+    }
+
     /// The total number of stored snapshots (active + closed).
     public var totalStored: Int { snapshots.count }
 
@@ -342,5 +355,7 @@ public actor SessionDiagnosticsTracker {
         activeOrder.removeAll()
         totalSessionsCreated = 0
         totalSessionsClosed = 0
+        totalUploadBytes = 0
+        totalDownloadBytes = 0
     }
 }

@@ -256,6 +256,81 @@ final class SwiftletEngineStateTests: XCTestCase {
     }
 }
 
+final class SwiftletCoreFacadeTests: XCTestCase {
+    func testConfigureStartStatusAndStop() async throws {
+        let node = ProxyNodeConfiguration.shadowsocks(
+            host: "127.0.0.1", port: 9999,
+            cipher: "aes-128-gcm", password: "facade",
+            obfsMode: nil, obfsHost: nil
+        )
+        let core = SwiftletCore()
+        try await core.configure(ProxyConfiguration(
+            nodes: [node], localSocksPort: 0, localHttpPort: 0
+        ))
+        try await core.start()
+        let status = await core.status()
+        XCTAssertEqual(status.state, .running)
+        XCTAssertEqual(status.nodeCount, 1)
+        await core.stop()
+        let stopped = await core.status()
+        XCTAssertEqual(stopped.state, .stopped)
+    }
+
+    func testReloadPublishesNewConfigurationAndKeepsListeners() async throws {
+        let first = ProxyNodeConfiguration.shadowsocks(
+            host: "127.0.0.1", port: 9999,
+            cipher: "aes-128-gcm", password: "first",
+            obfsMode: nil, obfsHost: nil
+        )
+        let second = ProxyNodeConfiguration.shadowsocks(
+            host: "127.0.0.1", port: 9998,
+            cipher: "aes-128-gcm", password: "second",
+            obfsMode: nil, obfsHost: nil
+        )
+        let core = SwiftletCore()
+        try await core.configure(ProxyConfiguration(
+            nodes: [first], localSocksPort: 0, localHttpPort: 0
+        ))
+        try await core.start()
+        let before = await core.status()
+
+        try await core.reload(configuration: ProxyConfiguration(
+            nodes: [second], rules: [.domainSuffix("example.com")],
+            localSocksPort: 0, localHttpPort: 0
+        ))
+        let after = await core.status()
+        XCTAssertEqual(after.state, .running)
+        XCTAssertEqual(after.nodeCount, 1)
+        XCTAssertEqual(after.ruleCount, 1)
+        XCTAssertEqual(after.localSocksPort, before.localSocksPort)
+        XCTAssertEqual(after.localHttpPort, before.localHttpPort)
+
+        await core.stop()
+    }
+
+    func testInvalidConfigurationIsRejectedBeforeStart() async {
+        let core = SwiftletCore()
+        let node = ProxyNodeConfiguration.shadowsocks(
+            host: "127.0.0.1", port: 9999,
+            cipher: "aes-128-gcm", password: "invalid",
+            obfsMode: nil, obfsHost: nil
+        )
+        do {
+            try await core.configure(ProxyConfiguration(
+                nodes: [node], localSocksPort: 12000, localHttpPort: 12000
+            ))
+            XCTFail("Expected invalid listener configuration")
+        } catch let error as SwiftletEngineError {
+            guard case .invalidConfiguration = error else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+}
+
 // MARK: - Engine Error Tests
 
 final class SwiftletEngineErrorTests: XCTestCase {

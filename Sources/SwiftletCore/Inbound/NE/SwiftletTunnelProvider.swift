@@ -441,7 +441,9 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         outboundChannels.removeValue(forKey: session)
 
         // ---- Resolve destination address --------------------------------
-        let destHost = session.destinationIP.description
+        guard let destinationIP = session.destinationIP,
+              let sourceIP = session.sourceIP else { return }
+        let destHost = destinationIP.description
         let destPort = Int(session.destinationPort)
 
         // ---- Establish outbound connection through the unified pipeline --
@@ -457,7 +459,7 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // hits to this session.
         let sessionContext = SessionContext(
             inbound: .tun,
-            clientAddress: "\(session.sourceIP):\(session.sourcePort)",
+            clientAddress: "\(sourceIP):\(session.sourcePort)",
             target: "\(destHost):\(destPort)"
         )
         // Fire‑and‑forget: the payload is buffered and written once the
@@ -465,7 +467,7 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let connectFuture = factory.connect(
             on: eventLoop, target: target, session: sessionContext
         )
-        connectFuture.whenComplete { [weak self] result in
+        connectFuture.whenComplete { [weak self] (result: Result<Channel, Error>) in
             guard let self = self else { return }
             switch result {
             case .success(let channel):
@@ -520,7 +522,9 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         sessionKey: TCPSessionKey,
         data: Data
     ) {
-        guard let session = tcpBridge.registry.lookup(sessionKey) else {
+        guard let session = tcpBridge.registry.lookup(sessionKey),
+              let destinationIP = sessionKey.destinationIP,
+              let sourceIP = sessionKey.sourceIP else {
             return
         }
 
@@ -540,8 +544,8 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         // Compute checksum.
         let checksum = TCPChecksum.computeIPv4(
-            sourceAddr: sessionKey.destinationIP,
-            destAddr: sessionKey.sourceIP,
+            sourceAddr: destinationIP,
+            destAddr: sourceIP,
             tcpSegment: tcpSegment
         )
         tcpSegment[16] = UInt8(truncatingIfNeeded: checksum >> 8)
@@ -549,8 +553,8 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         // Wrap in IPv4.
         guard let ipPacket = try? assembleIPv4ReplyPacket(
-            sourceAddr: sessionKey.destinationIP,
-            destAddr: sessionKey.sourceIP,
+            sourceAddr: destinationIP,
+            destAddr: sourceIP,
             payload: tcpSegment
         ) else { return }
 
@@ -561,7 +565,9 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     /// Builds and writes a TCP FIN‑ACK reply when the outbound side closes.
     fileprivate func writeTCPFinToTUN(sessionKey: TCPSessionKey) {
-        guard let session = tcpBridge.registry.lookup(sessionKey) else {
+        guard let session = tcpBridge.registry.lookup(sessionKey),
+              let destinationIP = sessionKey.destinationIP,
+              let sourceIP = sessionKey.sourceIP else {
             return
         }
 
@@ -576,16 +582,16 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         )
 
         let checksum = TCPChecksum.computeIPv4(
-            sourceAddr: sessionKey.destinationIP,
-            destAddr: sessionKey.sourceIP,
+            sourceAddr: destinationIP,
+            destAddr: sourceIP,
             tcpSegment: finAck
         )
         finAck[16] = UInt8(truncatingIfNeeded: checksum >> 8)
         finAck[17] = UInt8(truncatingIfNeeded: checksum)
 
         guard let ipPacket = try? assembleIPv4ReplyPacket(
-            sourceAddr: sessionKey.destinationIP,
-            destAddr: sessionKey.sourceIP,
+            sourceAddr: destinationIP,
+            destAddr: sourceIP,
             payload: finAck
         ) else { return }
 
@@ -612,8 +618,9 @@ open class SwiftletTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         _ = isNewMapping
         guard let transport = udpTransport else { return }
 
+        guard let destinationIP = session.destinationIP else { return }
         let target = ProxyTarget(
-            host: session.destinationIP.description,
+            host: destinationIP.description,
             port: session.destinationPort
         )
         let factory = outboundFactory

@@ -46,6 +46,7 @@ public enum SwiftletEngineState: Sendable, Equatable, CustomStringConvertible {
     case idle
     case starting
     case running
+    case reloading
     case stopping
     case stopped
 
@@ -54,6 +55,7 @@ public enum SwiftletEngineState: Sendable, Equatable, CustomStringConvertible {
         case .idle:     return "idle"
         case .starting: return "starting"
         case .running:  return "running"
+        case .reloading: return "reloading"
         case .stopping: return "stopping"
         case .stopped:  return "stopped"
         }
@@ -67,6 +69,8 @@ public enum SwiftletEngineError: Error, Sendable, CustomStringConvertible {
     case notRunning
     case shutdownTimeout
     case bindFailed(port: UInt16, reason: String)
+    case invalidConfiguration(String)
+    case operationInProgress
 
     public var description: String {
         switch self {
@@ -75,6 +79,10 @@ public enum SwiftletEngineError: Error, Sendable, CustomStringConvertible {
         case .shutdownTimeout:  return "Graceful shutdown timed out"
         case .bindFailed(let port, let reason):
             return "Failed to bind local proxy listener on port \(port): \(reason)"
+        case .invalidConfiguration(let reason):
+            return "Invalid proxy configuration: \(reason)"
+        case .operationInProgress:
+            return "A lifecycle operation is in progress"
         }
     }
 }
@@ -142,6 +150,9 @@ public final class SwiftletEngine: @unchecked Sendable {
     /// Policy groups with an active url-test probe loop.  Retained so
     /// `shutdown()` can cancel their background tasks.
     private var policyGroups: [ProxyGroup] = []
+    private let pipelineSlot = EnginePipelineSlot()
+    private var requestedSocksPort: UInt16 = 0
+    private var requestedHTTPPort: UInt16 = 0
 
     // MARK: - Channel References
 
@@ -164,10 +175,49 @@ public final class SwiftletEngine: @unchecked Sendable {
 
     /// The local HTTP proxy listen port, or 0 if not started.
     public private(set) var localHttpPort: UInt16 = 0
+    public private(set) var startedAt: Date?
 
     // MARK: - Initialisation
 
     public init() {}
+
+    /// Starts the engine from the canonical platform-independent model.
+    public func start(configuration: ProxyConfiguration) async throws {
+        try configuration.validate()
+        try await start(
+            nodes: configuration.nodes,
+            rules: configuration.rules,
+            localSocksPort: configuration.localSocksPort,
+            localHttpPort: configuration.localHttpPort,
+            namedNodes: configuration.namedNodes,
+            defaultGroupName: configuration.defaultGroupName,
+            fakeIPManager: configuration.fakeIPManager,
+            proxyGroups: configuration.proxyGroups,
+            policyBindings: configuration.policyBindings
+        )
+    }
+
+    public func status() async -> EngineStatus {
+        let active = await instrumentation.tracker.activeSnapshots
+        return EngineStatus(
+            state: state,
+            nodeCount: nodes.count,
+            ruleCount: rules.count,
+            activeConnections: active.count,
+            totalConnections: await instrumentation.tracker.totalSessionsCreated,
+            localSocksPort: localSocksPort,
+            localHttpPort: localHttpPort,
+            startedAt: startedAt
+        )
+    }
+
+    public func activeConnections() async -> [SessionSnapshot] {
+        await instrumentation.tracker.activeSnapshots
+    }
+
+    public func trafficStatistics() async -> TrafficStatistics {
+        await instrumentation.tracker.trafficStatistics()
+    }
 
     // MARK: - Start (Configuration Nodes)
 
@@ -193,12 +243,25 @@ public final class SwiftletEngine: @unchecked Sendable {
         guard state == .idle || state == .stopped else {
             throw SwiftletEngineError.alreadyRunning
         }
+        try ProxyConfiguration(
+            nodes: nodes,
+            namedNodes: namedNodes,
+            rules: rules,
+            proxyGroups: proxyGroups,
+            policyBindings: policyBindings,
+            defaultGroupName: defaultGroupName,
+            fakeIPManager: fakeIPManager,
+            localSocksPort: localSocksPort,
+            localHttpPort: localHttpPort
+        ).validate()
         state = .starting
 
         self.nodes = nodes
         self.rules = rules
         self.localSocksPort = localSocksPort
         self.localHttpPort = localHttpPort
+        self.requestedSocksPort = localSocksPort
+        self.requestedHTTPPort = localHttpPort
         self.fakeIPManager = fakeIPManager
 
         // ---- 1.  Event loop group ---------------------------------------
@@ -263,8 +326,14 @@ public final class SwiftletEngine: @unchecked Sendable {
             reusableSession: reusableSession
         )
         self.outboundFactory = factory
-        let connector = factory.makeUpstreamConnector()
-        let sessionConnector = factory.makeSessionConnector()
+        pipelineSlot.replace(factory)
+        let slot = pipelineSlot
+        let connector: SwiftletUpstreamConnector = { eventLoop, target in
+            slot.current().connect(on: eventLoop, target: target)
+        }
+        let sessionConnector: SwiftletSessionUpstreamConnector = { eventLoop, target, session in
+            slot.current().connect(on: eventLoop, target: target, session: session)
+        }
 
         // ---- 7.  Bootstrap inbound servers ------------------------------
         do {
@@ -310,6 +379,13 @@ public final class SwiftletEngine: @unchecked Sendable {
             }
 
             state = .running
+            startedAt = Date()
+            if let port = self.socks5Channel?.localAddress?.port {
+                self.localSocksPort = UInt16(port)
+            }
+            if let port = self.httpChannel?.localAddress?.port {
+                self.localHttpPort = UInt16(port)
+            }
         } catch {
             // A failed bind (typically NIOCore.IOError — address already in
             // use / permission denied) must not leave the engine wedged in
@@ -320,6 +396,69 @@ public final class SwiftletEngine: @unchecked Sendable {
             state = .stopped
             throw error
         }
+    }
+
+    /// Replaces routing and outbound configuration while keeping both local
+    /// listeners and established sessions alive. The replacement graph is
+    /// built before the pipeline slot is swapped, so validation/build failure
+    /// leaves the currently published pipeline untouched.
+    public func reload(configuration: ProxyConfiguration) async throws {
+        guard state == .running else { throw SwiftletEngineError.notRunning }
+        try configuration.validate()
+        guard configuration.localSocksPort == requestedSocksPort,
+              configuration.localHttpPort == requestedHTTPPort else {
+            throw SwiftletEngineError.invalidConfiguration(
+                "listener changes require a stop/start cycle"
+            )
+        }
+        guard let eventLoopGroup else { throw SwiftletEngineError.notRunning }
+
+        state = .reloading
+        defer { state = .running }
+
+        let replacementRouter = RoutingEngine()
+        for rule in configuration.rules { await replacementRouter.add(rule: rule) }
+        let fakeIP = configuration.fakeIPManager ?? fakeIPManager
+        await replacementRouter.setFakeIPManager(fakeIP)
+        for binding in configuration.policyBindings {
+            await replacementRouter.registerPolicy(binding)
+        }
+        for group in configuration.proxyGroups {
+            await replacementRouter.registerGroup(group)
+        }
+
+        let replacementFactory = OutboundPipelineFactory(
+            nodes: configuration.nodes,
+            namedNodes: configuration.namedNodes,
+            routingEngine: replacementRouter,
+            defaultGroupName: configuration.defaultGroupName,
+            fakeIPManager: fakeIP,
+            policyBindings: configuration.policyBindings,
+            instrumentation: instrumentation,
+            reusePolicy: reusePolicy,
+            reusableSession: reusableSession
+        )
+
+        let replacementProbe = ProxyNodeLatencyProbe.make(
+            group: eventLoopGroup,
+            namedNodes: configuration.namedNodes
+        )
+        for group in configuration.proxyGroups {
+            await group.setProbe(replacementProbe)
+            await group.startProbing()
+        }
+
+        // One reference swap publishes routing + protocol selection together.
+        pipelineSlot.replace(replacementFactory)
+        let previousGroups = policyGroups
+        policyGroups = configuration.proxyGroups
+        for group in previousGroups { await group.stopProbing() }
+
+        routingEngine = replacementRouter
+        outboundFactory = replacementFactory
+        nodes = configuration.nodes
+        rules = configuration.rules
+        fakeIPManager = fakeIP
     }
 
     // MARK: - Failure Teardown
@@ -342,6 +481,9 @@ public final class SwiftletEngine: @unchecked Sendable {
         fakeIPManager = nil
         localSocksPort = 0
         localHttpPort = 0
+        requestedSocksPort = 0
+        requestedHTTPPort = 0
+        startedAt = nil
     }
 
     // MARK: - Start (Subscription URIs)
@@ -367,8 +509,7 @@ public final class SwiftletEngine: @unchecked Sendable {
         }
 
         guard !parsedNodes.isEmpty else {
-            // At least one valid node is required.
-            throw SwiftletEngineError.alreadyRunning  // re‑use for simplicity
+            throw SwiftletEngineError.invalidConfiguration("no valid subscription nodes")
         }
 
         try await start(
@@ -401,7 +542,7 @@ public final class SwiftletEngine: @unchecked Sendable {
         let result = UnifiedConfigurationParser.parse(configurationRawText)
 
         guard !result.nodes.isEmpty else {
-            throw SwiftletEngineError.alreadyRunning  // no valid nodes
+            throw SwiftletEngineError.invalidConfiguration("no valid configuration nodes")
         }
 
         // Unlike the earlier implementation this path now carries the
@@ -477,6 +618,7 @@ public final class SwiftletEngine: @unchecked Sendable {
         self.localHttpPort = 0
 
         state = .stopped
+        startedAt = nil
     }
 
     // MARK: - Diagnostics
@@ -484,5 +626,19 @@ public final class SwiftletEngine: @unchecked Sendable {
     /// The number of idle channels in the connection pool.
     public var poolIdleChannels: Int {
         get async { await connectionPool?.totalIdleChannels ?? 0 }
+    }
+}
+
+/// Publishes a complete immutable outbound factory with one reference swap.
+private final class EnginePipelineSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var factory: OutboundPipelineFactory?
+
+    func replace(_ factory: OutboundPipelineFactory) {
+        lock.withLock { self.factory = factory }
+    }
+
+    func current() -> OutboundPipelineFactory {
+        lock.withLock { factory! }
     }
 }
